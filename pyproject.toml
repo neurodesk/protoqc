@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "protoqc"
+dynamic = ["version"]
+description = "Deterministic, protocol-customisable MRI quality control for missing slices and localised quality effects."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Neurodesk contributors" }]
+keywords = ["MRI", "quality control", "neuroimaging", "DICOM", "NIfTI", "BIDS"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "nibabel>=5.2",
+  "pydicom>=2.4",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+protoqc = "protoqc.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/neurodesk/protoqc"
+Issues = "https://github.com/neurodesk/protoqc/issues"
+
+[tool.hatch.version]
+path = "src/protoqc/engine.py"
+pattern = 'TOOL_VERSION = "(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/protoqc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["realdata: runs on real OpenNeuro scans downloaded on demand (slow, needs network)"]
+addopts = "-m 'not realdata'"

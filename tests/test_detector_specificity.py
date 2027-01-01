@@ -131,6 +131,13 @@ def test_ghost_fading_away_from_the_head_is_not_a_zipper(tmp_path: Path) -> None
     assert _check(_assess(tmp_path, vol), "zipper_line")["status"] == "pass"
 
 
+def test_nose_signal_on_a_faint_row_is_not_a_zipper(tmp_path: Path) -> None:
+    vol = _brain_in_air()
+    vol[32, :, 12] += 45.0
+    vol[32, 47:56, 12] += 250.0
+    assert _check(_assess(tmp_path, vol), "zipper_line")["status"] == "pass"
+
+
 def test_line_across_the_field_of_view_is_a_zipper(tmp_path: Path) -> None:
     vol = _brain_in_air()
     vol[32, :, 12] += 100.0

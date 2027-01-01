@@ -697,9 +697,11 @@ def _line_spans_field_of_view(excess: np.ndarray, line_air: np.ndarray) -> bool:
     if min(np.count_nonzero(air_idx < mid), np.count_nonzero(air_idx >= mid)) < _ZIPPER_MIN_END_AIR_PX:
         return False
     signed = excess[air_idx]
+    if np.median(signed) < 0.0:
+        signed = -signed
     overall = float(np.median(signed))
     quarters = [float(np.median(part)) for part in np.array_split(signed, 4)]
-    return min(quarters) >= 0.5 * overall if overall > 0.0 else max(quarters) <= 0.5 * overall
+    return min(quarters) >= 0.5 * overall and max(quarters) <= 2.0 * overall
 
 
 def _local_nbr_median(prof: np.ndarray, elig: np.ndarray, idx: int) -> float:

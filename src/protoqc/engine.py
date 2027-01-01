@@ -25,7 +25,7 @@ from .profile import base_preset_name, load_profile, profile_sha256
 
 REPORT_SCHEMA_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.3.0"
 
 # Checks that compare against a calibrated baseline when their mode is 'auto' or 'baseline'.
 BASELINE_CHECKS: tuple[str, ...] = ("local_noise", "local_blur", "local_signal_void", "local_gibbs")

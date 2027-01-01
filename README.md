@@ -10,7 +10,7 @@ It reads NIfTI (with BIDS sidecars) or DICOM. It writes `report.json`, `slices.t
 ## Quick start
 
 ```bash
-pip install protoqc
+pip install "protoqc @ git+https://github.com/neurodesk/protoqc@v0.3.0"
 ```
 
 ```bash

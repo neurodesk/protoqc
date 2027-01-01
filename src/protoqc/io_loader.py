@@ -93,6 +93,8 @@ class LoadedSeries:
     spatial_affine_scale_mismatch: bool = False
     non_magnitude_component: str | None = None
     sidecar_sources: list[str] = field(default_factory=list)
+    # Acquisition fields read off the slice axis of the image rather than declared in metadata.
+    slice_axis_fields: frozenset[str] = frozenset()
     # Files that belong to the input but could not be read, so the series may be incomplete.
     unreadable_files: list[str] = field(default_factory=list)
 
@@ -276,6 +278,11 @@ def _parse_axis_spec(spec: str) -> int | None:
     if s in mapping:
         return mapping[s]
     raise InputLoadError(f"Invalid axis specification: {spec!r}")
+
+
+def _profile_native_axis(spec: str) -> int | None:
+    """Native axis named by a profile axis setting, or None for "auto" and the in-plane "row"/"col"."""
+    return None if str(spec).strip().lower() in ("auto", "row", "col", "column") else _parse_axis_spec(spec)
 
 
 def _parse_bids_axis(direction: Any) -> int | None:
@@ -543,19 +550,44 @@ def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | No
     return None
 
 
-def _infer_slice_axis_from_geometry(
-    shape3: tuple[int, int, int], zooms3: tuple[float, float, float]
-) -> int | None:
-    """Guess the slice axis as the axis whose matrix size or voxel size differs from the other two.
+def _infer_slice_axis(
+    shape3: tuple[int, int, int],
+    zooms3: tuple[float, float, float],
+    pe_axis: int | None,
+    n_timed_slices: int | None,
+) -> tuple[int, str]:
+    """Work out an undeclared slice axis; return it with its SliceAxisSource.
 
-    In-plane matrices and voxels are usually square, so the odd axis is the slice or partition
-    axis. Returns None when neither gives a hint or when the two hints disagree.
+    Evidence, strongest first:
+
+    1. The phase-encoding axis lies in the slice plane, so it is never the slice axis.
+    2. ``n_timed_slices``, the length of SliceTiming, is the number of slices acquired. When one
+       axis has that many, the sidecar names it ("bids_slice_timing"). The list cannot decide when
+       an axis is just short of it, or when the odd axis is the usual slice axis 2 and is short of
+       it: lost slices look like that, and following the list would hide them.
+    3. In-plane matrices and voxels are usually square, so the axis whose matrix or voxel size
+       differs from the other two is the slice axis, unless the two hints disagree
+       ("inferred_geometry").
+    4. The last axis that is still possible ("default").
     """
+    allowed = [ax for ax in range(3) if ax != pe_axis]
     by_shape = _odd_one_out((float(shape3[0]), float(shape3[1]), float(shape3[2])), 0.0)
     by_zoom = _odd_one_out(zooms3, 1e-3)
-    if by_shape is not None and by_zoom is not None and by_shape != by_zoom:
-        return None
-    return by_shape if by_shape is not None else by_zoom
+    hints = {ax for ax in (by_shape, by_zoom) if ax in allowed}
+    geometry = hints.pop() if len(hints) == 1 else None
+
+    timed: list[int] = []
+    if n_timed_slices:
+        missing = {ax: n_timed_slices - shape3[ax] for ax in allowed}
+        slices_lost = any(0 < m <= 0.1 * n_timed_slices for m in missing.values())
+        slices_lost |= geometry == 2 and missing[2] > 0
+        if not slices_lost:
+            timed = [ax for ax in allowed if missing[ax] == 0]
+    if len(timed) == 1:
+        return timed[0], "bids_slice_timing"
+    if geometry is not None and (not timed or geometry in timed):
+        return geometry, "inferred_geometry"
+    return (timed or allowed)[-1], "default"
 
 
 def _nifti_spatial_unit_scale_mm(img: Any) -> float:
@@ -742,7 +774,7 @@ def load_nifti(
                         elif pe_dcm_dir.startswith("COL") and float(c_dots[c_cand]) >= 0.90:
                             dcm_pe_axis = c_cand
 
-    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > geometry inference > axis 2
+    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > inference
     freq_dim, phase_dim, slice_dim = img.header.get_dim_info()
     acq_type = str(metadata.get("MRAcquisitionType") or "").strip().upper()
     slice_axis = _parse_axis_spec(slice_axis_spec)
@@ -767,20 +799,26 @@ def load_nifti(
         zooms3 = tuple(float(z) for z in img.header.get_zooms()[:3])
         undeclared = "NIfTI slice_axis not declared in dim_info, BIDS sidecar, or profile; "
         confirm = "Set geometry.slice_axis in the profile to confirm."
-        slice_axis = _infer_slice_axis_from_geometry(shape3, zooms3)
-        if slice_axis is not None:
-            slice_axis_source = "inferred_geometry"
+        pe_declared = _profile_native_axis(pe_axis_spec)
+        if pe_declared is None:
+            pe_declared = _parse_bids_axis(metadata.get("PhaseEncodingDirection"))
+        if pe_declared is None:
+            pe_declared = dcm_pe_axis
+        timing = metadata.get("SliceTiming")
+        n_timed = len(timing) if isinstance(timing, list) else None
+        slice_axis, slice_axis_source = _infer_slice_axis(shape3, zooms3, pe_declared, n_timed)
+        evidence = f"matrix {list(shape3)}, voxel size {[round(z, 4) for z in zooms3]} mm"
+        if pe_declared is not None:
+            evidence += f", phase-encoding axis {pe_declared}"
+        if n_timed is not None:
+            evidence += f", SliceTiming length {n_timed}"
+        if slice_axis_source == "default":
             warnings_list.append(
-                f"{undeclared}inferred axis {slice_axis} from matrix {list(shape3)} "
-                f"and voxel size {[round(z, 4) for z in zooms3]} mm. {confirm}"
+                f"{undeclared}{evidence} do not settle it, defaulting to axis {slice_axis}. "
+                f"Slice-integrity checks miss defects along other axes. {confirm}"
             )
         else:
-            slice_axis = 2
-            slice_axis_source = "default"
-            warnings_list.append(
-                f"{undeclared}matrix {list(shape3)} and voxel size {[round(z, 4) for z in zooms3]} mm "
-                f"give no hint, defaulting to axis 2. Slice-integrity checks miss defects along other axes. {confirm}"
-            )
+            warnings_list.append(f"{undeclared}inferred axis {slice_axis} from {evidence}. {confirm}")
 
     # Resolve PE axis: profile > BIDS PhaseEncodingDirection > DICOM IOP+InPlanePE > NIfTI dim_info
     pe_detected = _parse_bids_axis(metadata.get("PhaseEncodingDirection"))
@@ -849,6 +887,11 @@ def load_nifti(
     else:
         slice_spacing = sc_spacing if (sc_spacing is not None and sc_spacing > 0) else z_slice_valid
     slice_thickness = sc_thickness if (sc_thickness is not None and sc_thickness > 0) else z_slice_valid
+    slice_axis_fields = {"num_slices", "coverage_mm"}
+    if slice_spacing != sc_spacing:
+        slice_axis_fields.add("slice_spacing_mm")
+    if slice_thickness != sc_thickness:
+        slice_axis_fields.add("slice_thickness_mm")
     n_slices = int(data.shape[slice_axis])
     coverage_mm = (
         (n_slices - 1) * slice_spacing + slice_thickness
@@ -901,6 +944,7 @@ def load_nifti(
         spatial_affine_singular=spatial_affine_singular,
         spatial_affine_scale_mismatch=spatial_affine_scale_mismatch,
         sidecar_sources=sidecar_sources,
+        slice_axis_fields=frozenset(slice_axis_fields),
     )
 
 

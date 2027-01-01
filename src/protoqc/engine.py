@@ -380,6 +380,21 @@ def _evaluate_rule(
     }
 
 
+def _slice_axis_withheld(series: LoadedSeries, profile: dict[str, Any]) -> bool:
+    """True when the slice axis is a guess and the profile refuses to judge a scan on a guess."""
+    return (
+        profile["geometry"]["slice_axis_fallback"] == "unavailable"
+        and series.metadata.get("SliceAxisSource") in GUESSED_SLICE_AXIS_SOURCES
+    )
+
+
+def _withheld_axis_message(series: LoadedSeries) -> str:
+    return (
+        f"Slice axis was not declared (source: {series.metadata.get('SliceAxisSource')}) and "
+        "geometry.slice_axis_fallback is 'unavailable'. Set geometry.slice_axis."
+    )
+
+
 def _assess_acquisition_conformance(
     series: LoadedSeries,
     profile: dict[str, Any],
@@ -406,6 +421,17 @@ def _assess_acquisition_conformance(
     for fname, obs in observed_map.items():
         rule = acq.get(fname)
         if rule is None:
+            continue
+        if fname in series.slice_axis_fields and _slice_axis_withheld(series, profile):
+            rows.append(
+                {
+                    "field": fname,
+                    "status": "unavailable",
+                    "observed": None,
+                    "expected": rule,
+                    "message": _withheld_axis_message(series),
+                }
+            )
             continue
         rows.append(_evaluate_rule(fname, obs, rule, default_missing))
 
@@ -626,10 +652,7 @@ def _withhold_unsupported_checks(
 ) -> list[dict[str, Any]]:
     """Mark checks UNAVAILABLE when the input cannot support their result."""
     unreadable = series.unreadable_files
-    axis_source = series.metadata.get("SliceAxisSource")
-    withhold_guessed = (
-        profile["geometry"]["slice_axis_fallback"] == "unavailable" and axis_source in GUESSED_SLICE_AXIS_SOURCES
-    )
+    withhold_guessed = _slice_axis_withheld(series, profile)
     slice_check_ids = {m["id"] for m in METRIC_CATALOG if m["category"] == "missing_slices"}
     out: list[dict[str, Any]] = []
     for chk in checks:
@@ -643,10 +666,7 @@ def _withhold_unsupported_checks(
                 "id": chk["id"],
                 "status": "unavailable",
                 "severity": chk["severity"],
-                "message": (
-                    f"Slice axis was not declared (source: {axis_source}) and "
-                    "geometry.slice_axis_fallback is 'unavailable'. Set geometry.slice_axis."
-                ),
+                "message": _withheld_axis_message(series),
                 "value": None,
                 "findings": [],
             }

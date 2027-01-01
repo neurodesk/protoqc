@@ -217,6 +217,76 @@ def test_guessed_slice_axis_withholds_slice_checks_when_asked(
     assert withheld.payload["verdict"] == "UNAVAILABLE"
 
 
+def test_guessed_slice_axis_withholds_acquisition_rules_that_depend_on_it(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (48, 64, 64), sidecar={"SliceThickness": 2.0, "RepetitionTime": 2.0})
+    prof = tmp_path / "study.yaml"
+    rules = {
+        "num_slices": 64,
+        "coverage_mm": {"min": 1.0},
+        "slice_spacing_mm": 2.0,
+        "slice_thickness_mm": 2.0,
+        "matrix_shape": [48, 64, 64],
+        "tr_ms": 2000,
+    }
+
+    def statuses(fallback: str) -> dict[str, str]:
+        text = {"profile_version": 1, "name": "s", "geometry": {"slice_axis_fallback": fallback}, "acquisition": rules}
+        prof.write_text(yaml.safe_dump(text))
+        report = assess_path(nii, profile_path=prof)
+        assert report.payload["verdict"] == ("UNAVAILABLE" if fallback == "unavailable" else "FAIL")
+        return {row["field"]: row["status"] for row in report.payload["acquisition_conformance"]}
+
+    guessed = statuses("guess")
+    assert guessed.pop("num_slices") == "fail"
+    assert set(guessed.values()) == {"pass"}
+    # The sidecar declares the thickness; the spacing is read off the guessed axis.
+    assert statuses("unavailable") == {
+        "num_slices": "unavailable",
+        "coverage_mm": "unavailable",
+        "slice_spacing_mm": "unavailable",
+        "slice_thickness_mm": "pass",
+        "matrix_shape": "pass",
+        "tr_ms": "pass",
+    }
+
+
+@pytest.mark.parametrize(
+    "shape,pe,n_timed,axis,source",
+    [
+        ((48, 64, 64), "i", 64, 2, "default"),  # not the odd axis: it carries phase encoding
+        ((48, 64, 64), "i", None, 2, "default"),
+        ((64, 64, 36), "k-", None, 1, "default"),
+        ((48, 64, 64), "j-", 64, 2, "bids_slice_timing"),
+        ((48, 64, 64), None, 64, 2, "default"),
+        ((40, 48, 64), None, 48, 1, "bids_slice_timing"),
+        ((64, 64, 36), "j", 36, 2, "bids_slice_timing"),
+        ((64, 64, 36), "j", None, 2, "inferred_geometry"),
+        # Lost slices must not move the axis to one that happens to have the full count.
+        ((64, 64, 63), "j", 64, 2, "inferred_geometry"),
+        ((64, 64, 36), "j", 64, 2, "inferred_geometry"),
+        ((63, 64, 64), "j", 64, 0, "inferred_geometry"),
+        ((60, 64, 59), "j", 60, 2, "default"),
+    ],
+)
+def test_sidecar_evidence_picks_or_rules_out_a_slice_axis(
+    tmp_path: Path, shape: tuple[int, int, int], pe: str | None, n_timed: int | None, axis: int, source: str
+) -> None:
+    sidecar: dict = {} if pe is None else {"PhaseEncodingDirection": pe}
+    if n_timed is not None:
+        sidecar["SliceTiming"] = [0.0] * n_timed
+
+    series = load_series(_bare_nifti(tmp_path, shape, sidecar=sidecar))
+
+    assert (series.slice_axis, series.metadata["SliceAxisSource"]) == (axis, source)
+
+
+def test_phase_encoding_axis_from_the_profile_is_not_guessed_as_slice_axis(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (48, 64, 64))
+    report = assess_path(nii, profile_path=_fallback_profile(tmp_path, phase_encode_axis="i"))
+
+    assert report.payload["input"]["slice_axis"] == 2
+
+
 def test_a_declared_slice_axis_is_not_a_guess(tmp_path: Path) -> None:
     nii = _bare_nifti(tmp_path, (64, 64, 36))
     prof = _fallback_profile(tmp_path, slice_axis="2", slice_axis_fallback="unavailable")

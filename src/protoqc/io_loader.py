@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1103,19 +1104,42 @@ def _parse_iop(
     )
 
 
-def _looks_like_dicom(path: Path) -> bool:
-    """True when a file that pydicom cannot parse was still meant to be DICOM."""
-    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
-        return True
+def _name_shape(path: Path) -> str:
+    """File name with every run of digits replaced by "#": slice_0031 and slice_0032 are both slice_#."""
+    return re.sub(r"\d+", "#", path.name.lower())
+
+
+def _belongs_to_series(path: Path, readable: list[Path]) -> bool:
+    """Decide whether a file that pydicom cannot parse is a damaged part of the DICOM input.
+
+    It is when any of these holds:
+
+    - The content starts like a DICOM file: a 128-byte preamble, then "DICM" or, in a file cut off
+      there, the first letters of it.
+    - The name ends in a DICOM extension (``DICOM_FILE_SUFFIXES``).
+    - The name equals the name of a readable DICOM file apart from its digits. This also covers
+      files without an extension and files with unusable content.
+    - The file is empty or a stub of at most 132 zero bytes (a cut-off preamble), its extension,
+      or lack of one, is that of a readable DICOM file, and its name contains a digit, as names of
+      exported images do.
+
+    Anything else, such as a README or notes, empty or not, is not part of the series.
+    """
     try:
         with path.open("rb") as f:
             head = f.read(133)
     except OSError:
-        return False
-    if head[128:132] == b"DICM":
+        head = None  # exists but cannot be read, so only the name can tell
+    if head is not None and len(head) > 128 and b"DICM".startswith(head[128:132]):
         return True
-    # Cut off inside the 128-byte preamble, which is conventionally all zeros.
-    return len(head) <= 132 and not any(head)
+    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
+        return True
+    shape = _name_shape(path)
+    shapes = {_name_shape(p) for p in readable}
+    if shape in shapes:
+        return True
+    is_stub = head is not None and len(head) <= 132 and not any(head)
+    return is_stub and "#" in shape and Path(shape).suffix in {Path(s).suffix for s in shapes}
 
 
 def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
@@ -1127,24 +1151,26 @@ def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
 
 
 def _collect_dicom_files(input_path: Path) -> tuple[list[Path], list[Path]]:
-    """Return (parseable DICOM files, files that look like DICOM but cannot be parsed)."""
+    """Return (parseable DICOM files, files of the same input that cannot be parsed).
+
+    ``_belongs_to_series`` states which unparseable files count; the rest are ignored.
+    """
     if input_path.is_file():
         return [input_path], []
     if not input_path.is_dir():
         raise InputLoadError(f"Input path not found: {input_path}")
     candidates = sorted(p for p in input_path.rglob("*") if p.is_file() and not p.name.startswith("."))
     dicom_files: list[Path] = []
-    unreadable: list[Path] = []
+    unparseable: list[Path] = []
     for cand in candidates:
         try:
             pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)
             dicom_files.append(cand)
         except Exception:
-            if _looks_like_dicom(cand):
-                unreadable.append(cand)
+            unparseable.append(cand)
     if not dicom_files:
         raise InputLoadError(f"No readable DICOM files found in {input_path}")
-    return dicom_files, unreadable
+    return dicom_files, [p for p in unparseable if _belongs_to_series(p, dicom_files)]
 
 
 def _parse_pe_direction_dicom(val: Any) -> int | None:
@@ -2445,7 +2471,7 @@ def load_dicom(
     if unreadable_names:
         shown = ", ".join(unreadable_names[:3]) + (", ..." if len(unreadable_names) > 3 else "")
         warnings_list.append(
-            f"{len(unreadable_names)} file(s) in the DICOM input look like DICOM but could not be read "
+            f"{len(unreadable_names)} file(s) of the DICOM input could not be read "
             f"({shown}); the series may be incomplete."
         )
 

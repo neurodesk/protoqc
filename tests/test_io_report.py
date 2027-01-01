@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import json
 import re
@@ -103,8 +104,8 @@ def _dicom_series(tmp_path: Path) -> Path:
     return write_phantom_dicom(vol, (1.5, 1.5, 1.5), meta, tmp_path / "dcm", seed=11)
 
 
-# 64 bytes: not even a preamble. 400: parses, but has no image tags. 800: has Rows, no PixelData.
-@pytest.mark.parametrize("keep_bytes", [0, 64, 400, 800])
+# 64 bytes: not even a preamble. 131: cut inside the "DICM" marker. 400: parses, but has no image tags. 800: has Rows, no PixelData.
+@pytest.mark.parametrize("keep_bytes", [0, 64, 131, 400, 800])
 @pytest.mark.parametrize("extension", [".dcm", ""])
 def test_truncated_dicom_file_makes_the_verdict_unavailable(
     tmp_path: Path, keep_bytes: int, extension: str
@@ -145,6 +146,44 @@ def test_non_dicom_clutter_in_a_series_directory_is_ignored(tmp_path: Path) -> N
 
     assert report.payload["verdict"] == "PASS"
     assert report.payload["input"]["warnings"] == []
+
+
+@pytest.mark.parametrize("name", ["README", "README.txt", "notes_1.txt", "slice_0032.json", "LOCK"])
+@pytest.mark.parametrize("extension", [".dcm", ""])
+def test_empty_clutter_in_a_series_directory_is_ignored(tmp_path: Path, name: str, extension: str) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        path.rename(path.with_suffix(extension))
+    (series_dir / name).write_bytes(b"")
+
+    report = assess_path(series_dir)
+
+    assert (report.payload["verdict"], report.payload["input"]["warnings"]) == ("PASS", [])
+
+
+@pytest.mark.parametrize(
+    "content", [b"", b"\0" * 100, b"II*\0" + b"\7" * 90, b"\7" * 128 + b"D", b"disk error"],
+    ids=["empty", "zeros", "other-preamble", "first-marker-letter", "garbage"],
+)
+def test_damaged_file_named_like_the_series_is_part_of_it(tmp_path: Path, content: bytes) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        path.rename(path.with_name(f"1.3.12.{path.stem[-4:]}.77"))
+    (series_dir / "1.3.12.0032.77").write_bytes(content)
+
+    report = assess_path(series_dir)
+
+    assert report.payload["verdict"] == "UNAVAILABLE"
+    assert any("1.3.12.0032.77" in w for w in report.payload["input"]["warnings"])
+
+
+def test_empty_file_among_hash_named_files_is_part_of_the_series(tmp_path: Path) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        last = path.rename(path.with_name(hashlib.md5(path.stem.encode()).hexdigest().upper()))
+    last.write_bytes(b"")
+
+    assert assess_path(series_dir).payload["verdict"] == "UNAVAILABLE"
 
 
 def _check(report, check_id: str) -> dict:

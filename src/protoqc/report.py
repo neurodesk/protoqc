@@ -485,6 +485,8 @@ def _format_finding_brief(finding: dict[str, Any]) -> str:
     if "between_slices" in finding and isinstance(finding["between_slices"], (list, tuple)) and len(finding["between_slices"]) == 2:
         s0, s1 = finding["between_slices"]
         parts.append(f"between_slices={s0}->{s1}")
+    if finding.get("axis") and finding.get("index") is not None:
+        parts.append(f"axis={finding['axis']}, index={finding['index']}")
     if "centroid_vox" in finding and isinstance(finding["centroid_vox"], (list, tuple)):
         coord_strs = [_safe_float_str(v, ".1f") for v in finding["centroid_vox"]]
         if coord_strs and all(c is not None for c in coord_strs):
@@ -543,7 +545,8 @@ def format_report_summary(payload: dict[str, Any], *, verbose: bool = False, max
         lines.append(
             f"{src} - verdict={verdict} "
             f"(pass={summ.get('pass', 0)} warn={summ.get('warn', 0)} "
-            f"fail={summ.get('fail', 0)} unavailable={summ.get('unavailable', 0)})"
+            f"fail={summ.get('fail', 0)} unavailable={summ.get('unavailable', 0)} "
+            f"info={summ.get('info', 0)} skipped={summ.get('skipped', 0)})"
         )
         lines.append(f"  profile: {pname} ({psha}) | shape: {shape} | voxel_mm: {vox} | slice_axis: {sa_str}")
         sc_sources = inp.get("sidecar_sources")

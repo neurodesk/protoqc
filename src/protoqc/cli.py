@@ -107,6 +107,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(
         f"verdict={verdict} pass={summ['pass']} warn={summ['warn']} "
         f"fail={summ['fail']} unavailable={summ['unavailable']} "
+        f"info={summ['info']} skipped={summ['skipped']} "
         f"report={written['report_json']}"
     )
     if not args.quiet:

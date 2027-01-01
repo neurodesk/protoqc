@@ -352,3 +352,29 @@ def test_4d_findings_get_a_thumbnail_of_the_flagged_volume(tmp_path: Path) -> No
     assert not red[margin:-margin, margin:-margin].any()
     assert page == _html_for(report, tmp_path)
     assert 'src="http' not in page
+
+
+# ---------------------------------------------------------------------------
+# CLI text
+# ---------------------------------------------------------------------------
+def test_cli_names_the_flagged_line_and_counts_every_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), seed=3)
+    vol, aff, meta, _ = apply_injections(vol, aff, meta, ["zipper:10:12"])
+    nii, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "zip.nii.gz")
+    out = tmp_path / "out"
+    counts = r"pass=\d+ warn=\d+ fail=\d+ unavailable=\d+ info=\d+ skipped=[1-9]\d*"
+    line = rf"verdict=[A-Z]+ {counts} report={re.escape(str(out / 'report.json'))}"
+
+    cli_main(["run", str(nii), "--preset", "t1w-3d", "--out", str(out)])
+    verbose = capsys.readouterr().out
+    assert re.fullmatch(line, verbose.splitlines()[0])
+    assert "slice=10, axis=col, index=12" in verbose
+
+    cli_main(["run", str(nii), "--preset", "t1w-3d", "--out", str(out), "-q"])
+    quiet = capsys.readouterr().out
+    assert re.fullmatch(line + "\n", quiet)
+
+    assert cli_main(["show", str(out)]) == 0
+    assert re.search(rf"\({counts}\)", capsys.readouterr().out)

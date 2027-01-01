@@ -17,8 +17,9 @@ import yaml
 from scipy import ndimage
 
 from protoqc import phantom
+from protoqc.cli import build_parser
 from protoqc.cli import main as cli_main
-from protoqc.engine import assess_path, exit_code_for_report
+from protoqc.engine import METRIC_CATALOG, assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
 from protoqc.phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
 from protoqc.profile import ProfileValidationError, load_profile
@@ -486,3 +487,37 @@ def test_summarize_exits_3_when_a_path_has_no_report(
     assert cli_main(["summarize", str(tmp_path / "empty")]) == 3
     assert cli_main(["summarize", str(tmp_path / "nowhere")]) == 3
     assert "no report.json" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# README
+# ---------------------------------------------------------------------------
+README = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+
+
+def _readme_blocks(language: str) -> list[str]:
+    return re.findall(rf"^```{language}\n(.*?)^```", README, re.S | re.M)
+
+
+def test_readme_profiles_load(tmp_path: Path) -> None:
+    profiles = _readme_blocks("yaml")
+    assert profiles
+    for number, text in enumerate(profiles):
+        path = tmp_path / f"{number}.yaml"
+        path.write_text(text)
+        load_profile(path)
+
+
+def test_readme_commands_parse_and_cover_the_tool() -> None:
+    commands = [
+        line.split("#")[0].split()[1:]
+        for block in _readme_blocks("bash")
+        for line in block.splitlines()
+        if line.startswith("protoqc ")
+    ]
+    for argv in commands:
+        build_parser().parse_args(argv)
+    assert {"run", "show", "summarize", "init-profile", "validate-profile", "calibrate"} <= {c[0] for c in commands}
+    for metric in METRIC_CATALOG:
+        assert f"`{metric['id']}`" in README
+    assert "What a PASS does not tell you" in README

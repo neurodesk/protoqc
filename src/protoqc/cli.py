@@ -325,10 +325,15 @@ def _cmd_selftest(_args: argparse.Namespace) -> int:
             print(f"selftest failed: DICOM gap not caught: {hdr_chk}", file=sys.stderr)
             return 1
 
-        # 4. Localised signal void must FAIL local_signal_void
+        # 4. Localised signal void must FAIL local_signal_void where a study profile asks for it
+        strict_profile = tmp / "strict.yaml"
+        strict_profile.write_text(
+            "profile_version: 1\nname: selftest-strict\nextends: t1w-3d\nchecks:\n  local_signal_void:\n    severity: fail\n",
+            encoding="utf-8",
+        )
         vol_v, aff_v, meta_v, _ = apply_injections(vol, aff, meta, ["signal-void:0.15"])
         v_nii, _ = write_phantom_nifti(vol_v, aff_v, meta_v, tmp / "void.nii.gz")
-        r_v = assess_path(v_nii, preset="t1w-3d")
+        r_v = assess_path(v_nii, profile_path=strict_profile)
         void_chk = next(c for c in r_v.payload["checks"] if c["id"] == "local_signal_void")
         if void_chk["status"] != "fail":
             print(f"selftest failed: signal void not caught: {void_chk}", file=sys.stderr)

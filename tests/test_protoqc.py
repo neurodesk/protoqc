@@ -35,6 +35,34 @@ from protoqc.profile import (
 from protoqc.report import write_outputs
 
 
+LOCAL_QUALITY_CHECKS = ("local_noise", "local_blur", "local_signal_void", "rf_spike", "zipper_line", "pe_ghosting")
+
+
+def _strict_preset(preset: str) -> dict:
+    """A study profile on top of a built-in preset that lets localised-quality checks FAIL."""
+    profile = get_preset(preset)
+    for check_id in LOCAL_QUALITY_CHECKS:
+        profile["checks"][check_id]["severity"] = "fail"
+    return profile
+
+
+def _strict_profile(tmp_path: Path, preset: str) -> Path:
+    """The same study profile as a YAML file."""
+    path = tmp_path / f"strict-{preset}.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "profile_version": 1,
+                "name": f"strict-{preset}",
+                "extends": preset,
+                "checks": {check_id: {"severity": "fail"} for check_id in LOCAL_QUALITY_CHECKS},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def _check(report, check_id: str) -> dict:
     return next(c for c in report.payload["checks"] if c["id"] == check_id)
 
@@ -189,7 +217,7 @@ def test_local_signal_void_and_coil_dropout(tmp_path: Path) -> None:
     vol, aff, meta = generate_phantom(shape=(64, 64, 36), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=51)
     v_void, a_void, m_void, gt = apply_injections(vol, aff, meta, ["signal-void:0.15"])
     nii, _ = write_phantom_nifti(v_void, a_void, m_void, tmp_path / "void.nii.gz")
-    rep = assess_path(nii, preset="t1w-3d")
+    rep = assess_path(nii, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk = _check(rep, "local_signal_void")
     assert chk["status"] == "fail"
     assert len(chk["findings"]) >= 1
@@ -204,7 +232,7 @@ def test_local_noise_elevation_including_zeroed_air(tmp_path: Path) -> None:
     # Test with zeroed air background too!
     v_n, a_n, m_n, gt = apply_injections(vol, aff, meta, ["local-noise:5.0", "zero-air"])
     nii, _ = write_phantom_nifti(v_n, a_n, m_n, tmp_path / "noise_zero_air.nii.gz")
-    rep = assess_path(nii, preset="t1w-3d")
+    rep = assess_path(nii, profile_path=_strict_profile(tmp_path, "t1w-3d"))
 
     assert rep.payload["tiling"]["has_air_background"] is False
     # Ghosting must cleanly skip when air is zeroed
@@ -223,7 +251,7 @@ def test_local_blur_and_pe_motion_anisotropy(tmp_path: Path) -> None:
 
     # Localised Gaussian blur patch
     v_b, a_b, m_b, gt = apply_injections(vol, aff, meta, ["local-blur:3.5"], pe_axis=0)
-    r_b = assess_path(write_phantom_nifti(v_b, a_b, m_b, tmp_path / "blur.nii.gz")[0], preset="t1w-3d")
+    r_b = assess_path(write_phantom_nifti(v_b, a_b, m_b, tmp_path / "blur.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_b = _check(r_b, "local_blur")
     assert chk_b["status"] in ("warn", "fail")
     bbox = gt["injections"][0]["bbox_vox"]
@@ -233,7 +261,7 @@ def test_local_blur_and_pe_motion_anisotropy(tmp_path: Path) -> None:
 
     # Directional PE motion blur
     v_m, a_m, m_m, _ = apply_injections(vol, aff, meta, ["pe-motion:3.0"], pe_axis=0)
-    r_m = assess_path(write_phantom_nifti(v_m, a_m, m_m, tmp_path / "pemotion.nii.gz")[0], preset="t1w-3d")
+    r_m = assess_path(write_phantom_nifti(v_m, a_m, m_m, tmp_path / "pemotion.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_m = _check(r_m, "local_blur")
     assert chk_m["status"] == "fail"
     assert any(f.get("kind") == "pe_directional_motion_blur" for f in chk_m["findings"])
@@ -244,14 +272,14 @@ def test_rf_spike_and_zipper_line(tmp_path: Path) -> None:
 
     # RF k-space spike on slice 16
     v_s, a_s, m_s, _ = apply_injections(vol, aff, meta, ["rf-spike:16:0.16"])
-    r_s = assess_path(write_phantom_nifti(v_s, a_s, m_s, tmp_path / "spike.nii.gz")[0], preset="t1w-3d")
+    r_s = assess_path(write_phantom_nifti(v_s, a_s, m_s, tmp_path / "spike.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_s = _check(r_s, "rf_spike")
     assert chk_s["status"] == "fail"
     assert any(f["slice"] == 16 for f in chk_s["findings"])
 
     # Column zipper on slice 14 at col 32
     v_z, a_z, m_z, _ = apply_injections(vol, aff, meta, ["zipper:14:32"])
-    r_z = assess_path(write_phantom_nifti(v_z, a_z, m_z, tmp_path / "zipper.nii.gz")[0], preset="t1w-3d")
+    r_z = assess_path(write_phantom_nifti(v_z, a_z, m_z, tmp_path / "zipper.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_z = _check(r_z, "zipper_line")
     assert chk_z["status"] == "fail"
     assert any(f["slice"] == 14 and f["axis"] == "col" and f["index"] == 32 for f in chk_z["findings"])
@@ -261,22 +289,22 @@ def test_pe_ghosting_axis_swap_and_gibbs_ringing(tmp_path: Path) -> None:
     # PE along axis 0
     vol0, aff0, meta0 = generate_phantom(shape=(64, 64, 32), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=91, pe_axis=0)
     vg0, ag0, mg0, _ = apply_injections(vol0, aff0, meta0, ["pe-ghost:0.14"], pe_axis=0)
-    rg0 = assess_path(write_phantom_nifti(vg0, ag0, mg0, tmp_path / "ghost_pe0.nii.gz")[0], preset="t1w-3d")
+    rg0 = assess_path(write_phantom_nifti(vg0, ag0, mg0, tmp_path / "ghost_pe0.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     assert _check(rg0, "pe_ghosting")["status"] == "fail"
 
     # Swap metadata PE axis to 1 (ghost is actually on axis 0 -> RO null cancels it!)
     mg0_swapped = dict(mg0)
     mg0_swapped["PhaseEncodingDirection"] = "j"
-    rg0_swap = assess_path(write_phantom_nifti(vg0, ag0, mg0_swapped, tmp_path / "ghost_swap.nii.gz")[0], preset="t1w-3d")
+    rg0_swap = assess_path(write_phantom_nifti(vg0, ag0, mg0_swapped, tmp_path / "ghost_swap.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
     assert _check(rg0_swap, "pe_ghosting")["status"] == "pass"
 
     # Gibbs ringing via k-space truncation (default severity='info', escalates to 'warn' when configured)
     vgib, agib, mgib, _ = apply_injections(vol0, aff0, mg0, ["gibbs-ringing:0.42"], pe_axis=0)
     gib_nii, _ = write_phantom_nifti(vgib, agib, mgib, tmp_path / "gibbs.nii.gz")
-    rgib = assess_path(gib_nii, preset="t1w-3d")
+    rgib = assess_path(gib_nii, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_g = _check(rgib, "local_gibbs")
     assert chk_g["status"] == "info" and len(chk_g["findings"]) > 0
-    p_gw = get_preset("t1w-3d")
+    p_gw = _strict_preset("t1w-3d")
     p_gw["checks"]["local_gibbs"]["severity"] = "warn"
     assert _check(assess(load_series(gib_nii), p_gw), "local_gibbs")["status"] == "warn"
 
@@ -364,7 +392,7 @@ def test_calibration_end_to_end_and_hash_guard(tmp_path: Path) -> None:
         ref_paths.append(nii)
 
     # Use default mode='auto' from preset directly (exact documented init-profile -> calibrate -> run flow)
-    prof = get_preset("t1w-3d")
+    prof = _strict_preset("t1w-3d")
     prof_path = tmp_path / "cal_prof.yaml"
     prof_path.write_text(yaml.safe_dump(prof), encoding="utf-8")
 
@@ -412,7 +440,7 @@ def test_calibration_end_to_end_and_hash_guard(tmp_path: Path) -> None:
 
     # Mismatched profile must be rejected
     with pytest.raises(ValueError, match="profile_sha256"):
-        assess_path(test_clean, preset="t2w-2d", baseline=load_baseline(base_path))
+        assess_path(test_clean, profile_path=_strict_profile(tmp_path, "t2w-2d"), baseline=load_baseline(base_path))
 
 
 def test_cli_subcommands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -576,7 +604,7 @@ def test_4d_later_volume_defects_and_insufficient_dwi_shells(tmp_path: Path) -> 
     v_sp = vol.copy()
     v3_sp, _, _, _ = apply_injections(v_sp[:, :, :, 3], aff, meta, ["rf-spike:10:0.18"])
     v_sp[:, :, :, 3] = v3_sp
-    r_sp = assess_path(write_phantom_nifti(v_sp, aff, meta, tmp_path / "epi_spike_t3.nii.gz")[0], preset="epi-bold")
+    r_sp = assess_path(write_phantom_nifti(v_sp, aff, meta, tmp_path / "epi_spike_t3.nii.gz")[0], profile_path=_strict_profile(tmp_path, "epi-bold"))
     chk_sp = _check(r_sp, "rf_spike")
     assert chk_sp["status"] == "fail"
     assert any(f.get("volume") == 3 and f.get("slice") == 10 for f in chk_sp["findings"])
@@ -584,7 +612,7 @@ def test_4d_later_volume_defects_and_insufficient_dwi_shells(tmp_path: Path) -> 
     # 2. All-NaN slice ONLY in later volume t=2 must FAIL blank_slice
     v_nan = vol.copy()
     v_nan[:, :, 9, 2] = np.nan
-    r_nan = assess_path(write_phantom_nifti(v_nan, aff, meta, tmp_path / "epi_nan_t2.nii.gz")[0], preset="epi-bold")
+    r_nan = assess_path(write_phantom_nifti(v_nan, aff, meta, tmp_path / "epi_nan_t2.nii.gz")[0], profile_path=_strict_profile(tmp_path, "epi-bold"))
     chk_bl = _check(r_nan, "blank_slice")
     assert chk_bl["status"] == "fail"
     assert any(f.get("volume") == 2 and f.get("slice") == 9 for f in chk_bl["findings"])
@@ -593,7 +621,7 @@ def test_4d_later_volume_defects_and_insufficient_dwi_shells(tmp_path: Path) -> 
     nii_dwi, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "dwi_small_shells.nii.gz")
     bval_p = tmp_path / "dwi_small_shells.bval"
     bval_p.write_text("0 0 500 500 1000 1000 2000 2000\n", encoding="utf-8")
-    r_dwi = assess_path(nii_dwi, preset="dwi-4d", bval_path=bval_p)
+    r_dwi = assess_path(nii_dwi, profile_path=_strict_profile(tmp_path, "dwi-4d"), bval_path=bval_p)
     assert _check(r_dwi, "temporal_slice_dropout")["status"] == "unavailable"
 
     # Provenance: changing .bval MUST alter input_sha256
@@ -969,18 +997,18 @@ def test_round3_large_noise_blur_patches_and_tiny_volume(tmp_path: Path) -> None
         for seed in (11, 44, 71):
             vol, aff, meta = generate_phantom(shape=shape, voxel_sizes_mm=(2.0, 2.0, 2.0), seed=seed)
             vn, an, mn, _ = apply_injections(vol, aff, meta, ["local-noise:5.0"], seed=seed + 100)
-            rn = assess_path(write_phantom_nifti(vn, an, mn, tmp_path / f"ln_{shape[2]}_{seed}.nii.gz")[0], preset="t1w-3d")
+            rn = assess_path(write_phantom_nifti(vn, an, mn, tmp_path / f"ln_{shape[2]}_{seed}.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
             assert _check(rn, "local_noise")["status"] == "fail"
 
             vb, ab, mb, _ = apply_injections(vol, aff, meta, ["local-blur:3.0"], seed=seed + 100)
-            rb = assess_path(write_phantom_nifti(vb, ab, mb, tmp_path / f"lb_{shape[2]}_{seed}.nii.gz")[0], preset="t1w-3d")
+            rb = assess_path(write_phantom_nifti(vb, ab, mb, tmp_path / f"lb_{shape[2]}_{seed}.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
             assert _check(rb, "local_blur")["status"] == "fail"
 
     # Tiny (2, 3, 1) FOV volume must not emit nan or RuntimeWarning
     tiny = np.ones((2, 3, 1), dtype=np.float32) * 100.0
     tiny_nii = tmp_path / "tiny.nii.gz"
     nib.save(nib.Nifti1Image(tiny, np.eye(4)), str(tiny_nii))
-    p_fov = get_preset("t1w-3d")
+    p_fov = _strict_preset("t1w-3d")
     p_fov["mask"]["method"] = "fov"
     r_tiny = assess(load_series(tiny_nii), p_fov)
     assert "nan" not in _check(r_tiny, "local_noise")["message"].lower()
@@ -1269,7 +1297,7 @@ def test_round5_geometry_blank_metadata_and_duplicate_calibration(tmp_path: Path
 def test_round5_blur_monotonicity_fail_z_and_multigeometry_specificity(tmp_path: Path) -> None:
     # 1. Real anatomical.nii under t1w-3d must not false FAIL
     anat = Path(nib.__file__).parent / "tests" / "data" / "anatomical.nii"
-    r_anat = assess_path(anat, preset="t1w-3d")
+    r_anat = assess_path(anat, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     assert r_anat.payload["verdict"] != "FAIL", r_anat.payload["checks"]
 
     # 2. Clean 2D thick-slice and 2-3 mm EPI geometries must not false FAIL
@@ -1280,20 +1308,20 @@ def test_round5_blur_monotonicity_fail_z_and_multigeometry_specificity(tmp_path:
         ("epi2mm", dict(contrast="epi", shape=(96, 96, 60), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=42), "epi-bold"),
     ):
         v, a, m = generate_phantom(**kw)
-        r = assess_path(write_phantom_nifti(v, a, m, tmp_path / f"clean_{label}.nii.gz")[0], preset=preset)
+        r = assess_path(write_phantom_nifti(v, a, m, tmp_path / f"clean_{label}.nii.gz")[0], profile_path=_strict_profile(tmp_path, preset))
         assert r.payload["verdict"] != "FAIL", f"False FAIL on {label}: {r.payload['checks']}"
 
     # 3. Severe blur (sigma=5, 8) must never drop out and pass
     v0, a0, m0 = generate_phantom(shape=(64, 64, 40), voxel_sizes_mm=(1.5, 1.5, 1.5), seed=42)
     for sig in (2.0, 5.0, 8.0):
         vb, ab, mb, _ = apply_injections(v0, a0, m0, [f"local-blur:{sig}"], seed=142)
-        rb = assess_path(write_phantom_nifti(vb, ab, mb, tmp_path / f"blur_{sig}.nii.gz")[0], preset="t1w-3d")
+        rb = assess_path(write_phantom_nifti(vb, ab, mb, tmp_path / f"blur_{sig}.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d"))
         assert _check(rb, "local_blur")["status"] == "fail"
 
     # 4. local_blur respects raised fail_z even when warn_z is unchanged
     vb2, ab2, mb2, _ = apply_injections(v0, a0, m0, ["local-blur:2.0"], seed=111)
     pb2 = write_phantom_nifti(vb2, ab2, mb2, tmp_path / "blur_fz.nii.gz")[0]
-    p_fz = get_preset("t1w-3d")
+    p_fz = _strict_preset("t1w-3d")
     p_fz["checks"]["local_blur"]["fail_z"] = 1_000_000.0
     p_fz["checks"]["local_blur"]["warn_z"] = 2.8
     p_fz["checks"]["local_blur"]["min_edge_width_ratio"] = 1.05
@@ -1303,8 +1331,8 @@ def test_round5_blur_monotonicity_fail_z_and_multigeometry_specificity(tmp_path:
     vc, ac, mc = generate_phantom(shape=(48, 48, 60), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=42)
     vnc, aff_nc, mnc, _ = apply_injections(vc, ac, mc, ["local-noise:5.0"], seed=142)
     vbc, aff_bc, mbc, _ = apply_injections(vc, ac, mc, ["local-blur:3.0"], seed=142)
-    assert _check(assess_path(write_phantom_nifti(vnc, aff_nc, mnc, tmp_path / "c48_n.nii.gz")[0], preset="t1w-3d"), "local_noise")["status"] in ("warn", "fail")
-    assert _check(assess_path(write_phantom_nifti(vbc, aff_bc, mbc, tmp_path / "c48_b.nii.gz")[0], preset="t1w-3d"), "local_blur")["status"] in ("warn", "fail")
+    assert _check(assess_path(write_phantom_nifti(vnc, aff_nc, mnc, tmp_path / "c48_n.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_noise")["status"] in ("warn", "fail")
+    assert _check(assess_path(write_phantom_nifti(vbc, aff_bc, mbc, tmp_path / "c48_b.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_blur")["status"] in ("warn", "fail")
 
 
 # =============================================================================
@@ -1321,7 +1349,7 @@ def test_realworld_int16_zero_pad_cavity_and_mixed_mag_phase_dicom(tmp_path: Pat
     v_int16 = np.rint(v * 0.25).astype(np.int16)  # ~250 max, low noise -> strong int16 quantization
     p_i16 = tmp_path / "quant_int16.nii.gz"
     nib.save(nib.Nifti1Image(v_int16, a), str(p_i16))
-    r_i16 = assess_path(p_i16, preset="flair")
+    r_i16 = assess_path(p_i16, profile_path=_strict_profile(tmp_path, "flair"))
     assert _check(r_i16, "local_noise")["status"] != "fail"
 
     # 2. Zero-padded FOV border (40% zero columns) must not false-FAIL zipper_line, while a real 1-px zipper still fails
@@ -1330,18 +1358,18 @@ def test_realworld_int16_zero_pad_cavity_and_mixed_mag_phase_dicom(tmp_path: Pat
     v_zp[:, :10, :] = 0.0
     v_zp[:, -10:, :] = 0.0
     p_zp, _ = write_phantom_nifti(v_zp, a2, m2, tmp_path / "zero_pad.nii.gz")
-    assert _check(assess_path(p_zp, preset="t1w-3d"), "zipper_line")["status"] == "pass"
+    assert _check(assess_path(p_zp, profile_path=_strict_profile(tmp_path, "t1w-3d")), "zipper_line")["status"] == "pass"
 
     v_zp_zip, _, m_zp_zip, _ = apply_injections(v_zp, a2, m2, ["zipper:12:32"], seed=2403)
     p_zp_zip, _ = write_phantom_nifti(v_zp_zip, a2, m_zp_zip, tmp_path / "zero_pad_zip.nii.gz")
-    assert _check(assess_path(p_zp_zip, preset="t1w-3d"), "zipper_line")["status"] == "fail"
+    assert _check(assess_path(p_zp_zip, profile_path=_strict_profile(tmp_path, "t1w-3d")), "zipper_line")["status"] == "fail"
 
     # 3. Zero-intensity interior anatomical cavity (simulating paranasal sinus / FLAIR-nulled ventricle)
     #    must not trigger local_signal_void, while attenuated coil dropout (signal-void:0.15) still fails.
     v_cav = v2.copy()
     v_cav[28:36, 28:36, 10:15] = 0.0
     p_cav, _ = write_phantom_nifti(v_cav, a2, m2, tmp_path / "sinus_cavity.nii.gz")
-    assert _check(assess_path(p_cav, preset="flair"), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_cav, profile_path=_strict_profile(tmp_path, "flair")), "local_signal_void")["status"] == "pass"
 
     # 4. Mixed Magnitude + signed Phase Enhanced MR DICOM separates phase from magnitude QC
     v_enh, _, m_enh = generate_phantom(shape=(48, 48, 16), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=2404)
@@ -1374,7 +1402,7 @@ def test_realworld_int16_zero_pad_cavity_and_mixed_mag_phase_dicom(tmp_path: Pat
     assert s_mix.data.ndim == 3 and s_mix.data.shape == (48, 48, 16)
     assert float(np.min(s_mix.data)) >= 0.0
     assert any("phase/fieldmap" in w.lower() for w in s_mix.warnings)
-    r_mix = assess(s_mix, get_preset("t1w-3d"))
+    r_mix = assess(s_mix, _strict_preset("t1w-3d"))
     assert r_mix.payload["verdict"] != "FAIL", r_mix.payload["checks"]
 
 
@@ -1384,7 +1412,7 @@ def test_realworld_4d_drift_highb_dwi_and_calibrated_air_motion(tmp_path: Path) 
     v_drift = vol4.copy()
     v_drift[:, :, :, 5] *= 0.82
     p_drift, _ = write_phantom_nifti(v_drift, aff4, meta4, tmp_path / "epi_drift.nii.gz")
-    assert _check(assess_path(p_drift, preset="epi-bold"), "temporal_slice_dropout")["status"] == "pass"
+    assert _check(assess_path(p_drift, profile_path=_strict_profile(tmp_path, "epi-bold")), "temporal_slice_dropout")["status"] == "pass"
 
     # 2. High-b (b=1500) 25% directional anisotropy modulation does not false-FAIL DWI temporal_slice_dropout
     v_dwi = vol4.copy()
@@ -1392,14 +1420,14 @@ def test_realworld_4d_drift_highb_dwi_and_calibrated_air_motion(tmp_path: Path) 
     p_dwi, _ = write_phantom_nifti(v_dwi, aff4, meta4, tmp_path / "dwi_aniso.nii.gz")
     bval_p = tmp_path / "dwi_aniso.bval"
     bval_p.write_text("0 1500 1500 1500 1500 1500 1500 1500\n", encoding="utf-8")
-    assert _check(assess_path(p_dwi, preset="dwi-4d", bval_path=bval_p), "temporal_slice_dropout")["status"] == "pass"
+    assert _check(assess_path(p_dwi, profile_path=_strict_profile(tmp_path, "dwi-4d"), bval_path=bval_p), "temporal_slice_dropout")["status"] == "pass"
 
     # 3. Calibrated air_motion_p90 catches elevated background motion energy while clean scans pass
     refs = []
     for seed in (2510, 2511, 2512):
         v, a, m = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), noise_sigma=0.015, seed=seed)
         refs.append(write_phantom_nifti(v, a, m, tmp_path / f"am_ref_{seed}.nii.gz")[0])
-    prof = get_preset("t1w-3d")
+    prof = _strict_preset("t1w-3d")
     base = calibrate_protocol(refs, prof, min_scans=3)
     assert "log_air_motion_p90" in base["metrics"]
     assert base["leave_one_out_fpr"] == 0.0
@@ -1410,7 +1438,7 @@ def test_realworld_4d_drift_highb_dwi_and_calibrated_air_motion(tmp_path: Path) 
     air_mask = v_mot < np.percentile(v_mot, 40)
     v_mot[air_mask] += np.abs(rng.normal(0.0, 80.0, size=int(np.count_nonzero(air_mask))))
     p_mot, _ = write_phantom_nifti(v_mot, a_mot, m_mot, tmp_path / "am_motion.nii.gz")
-    r_mot = assess_path(p_mot, preset="t1w-3d", baseline=base)
+    r_mot = assess_path(p_mot, profile_path=_strict_profile(tmp_path, "t1w-3d"), baseline=base)
     chk_blur = _check(r_mot, "local_blur")
     assert chk_blur["status"] == "fail"
     assert any(f.get("kind") == "elevated_air_background_signal" for f in chk_blur["findings"])
@@ -1455,7 +1483,7 @@ def test_sharp_total_void_and_monotonic_deep_void(tmp_path: Path) -> None:
     dist_mm = np.sqrt(((zz - 32) * 2.0) ** 2 + ((yy - 32) * 2.0) ** 2 + ((xx - 18) * 2.0) ** 2)
     v_sharp[dist_mm <= 14.0] = 0.0
     p_sharp, _ = write_phantom_nifti(v_sharp, aff, meta, tmp_path / "sharp_void.nii.gz")
-    r_sharp = assess_path(p_sharp, preset="t1w-3d")
+    r_sharp = assess_path(p_sharp, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_v = _check(r_sharp, "local_signal_void")
     assert chk_v["status"] == "fail"
     assert any(f.get("kind") == "focal_total_signal_void" for f in chk_v["findings"])
@@ -1464,7 +1492,7 @@ def test_sharp_total_void_and_monotonic_deep_void(tmp_path: Path) -> None:
     for depth in ("0.0", "0.01", "0.15"):
         vd, ad, md, _ = apply_injections(vol, aff, meta, [f"signal-void:{depth}"], seed=51)
         pd, _ = write_phantom_nifti(vd, ad, md, tmp_path / f"void_{depth}.nii.gz")
-        rd = assess_path(pd, preset="t1w-3d")
+        rd = assess_path(pd, profile_path=_strict_profile(tmp_path, "t1w-3d"))
         assert _check(rd, "local_signal_void")["status"] == "fail", f"Expected FAIL for signal-void:{depth}"
 
 
@@ -1555,7 +1583,7 @@ def test_transient_4d_pe_ghosting_and_nifti_pixdim_affine_mismatch(tmp_path: Pat
     v_one, _, _, _ = apply_injections(vol4[:, :, :, 3].copy(), aff4, meta4, ["pe-ghost:0.22"], seed=2701)
     vol4[:, :, :, 3] = v_one
     p_ghost4, _ = write_phantom_nifti(vol4, aff4, meta4, tmp_path / "epi_transient_ghost.nii.gz")
-    r_g4 = assess_path(p_ghost4, preset="epi-bold")
+    r_g4 = assess_path(p_ghost4, profile_path=_strict_profile(tmp_path, "epi-bold"))
     chk_g = _check(r_g4, "pe_ghosting")
     assert chk_g["status"] == "fail"
     assert any(f.get("volume") == 3 for f in chk_g["findings"])
@@ -1568,7 +1596,7 @@ def test_transient_4d_pe_ghosting_and_nifti_pixdim_affine_mismatch(tmp_path: Pat
     img.header["pixdim"][1:4] = [2.0, 2.0, 2.0]
     bad_mm = tmp_path / "pixdim_mismatch.nii.gz"
     nib.save(img, str(bad_mm))
-    r_mm = assess_path(bad_mm, preset="t1w-3d")
+    r_mm = assess_path(bad_mm, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     chk_h = _check(r_mm, "missing_slice_header")
     assert chk_h["status"] == "fail"
     assert any(f.get("kind") == "pixdim_affine_scale_mismatch" for f in chk_h["findings"])
@@ -1593,12 +1621,12 @@ def test_calibration_and_baseline_hardening(tmp_path: Path) -> None:
     for s in (2801, 2802, 2803):
         v, a, m = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s)
         refs.append(write_phantom_nifti(v, a, m, tmp_path / f"cal_ref_{s}.nii.gz")[0])
-    prof = get_preset("t1w-3d")
+    prof = _strict_preset("t1w-3d")
     base = calibrate_protocol(refs, prof, min_scans=3)
     assert base["algorithm_sha256"] == algorithm_sha256()
 
     # 1. Renaming profile name/description preserves profile_sha256
-    prof_renamed = get_preset("t1w-3d")
+    prof_renamed = _strict_preset("t1w-3d")
     prof_renamed["name"] = "renamed-site-protocol"
     prof_renamed["description"] = "Cosmetic rename"
     assert profile_sha256(prof_renamed) == profile_sha256(prof)
@@ -1644,7 +1672,7 @@ def test_calibration_and_baseline_hardening(tmp_path: Path) -> None:
         calibrate_protocol([d1, d2], prof, min_scans=2)
 
     # 5. tiling.min_cluster_tiles applies cleanly when per-check min_cluster_tiles is None
-    p_cl = get_preset("t1w-3d")
+    p_cl = _strict_preset("t1w-3d")
     p_cl["tiling"]["min_cluster_tiles"] = 5
     assert p_cl["checks"]["local_noise"]["min_cluster_tiles"] is None
     assert profile_sha256(p_cl) != profile_sha256(prof)
@@ -1659,7 +1687,7 @@ def test_zero_fill_rf_spike_ragged_zipper_bonferroni_and_cli_hygiene(tmp_path: P
     for s in (2901, 2902, 2903):
         vc, ac, mc = generate_phantom(shape=(64, 64, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s)
         pc, _ = write_phantom_nifti(vc, ac, mc, tmp_path / f"clean24_{s}.nii.gz")
-        rc = assess_path(pc, preset="t1w-3d")
+        rc = assess_path(pc, profile_path=_strict_profile(tmp_path, "t1w-3d"))
         assert _check(rc, "slice_discontinuity")["status"] == "pass"
 
     # 2. Zero-filled k-space (x1.5 and x2.0) passes rf_spike; real spike inside x1.5 zero-fill STILL fails
@@ -1673,21 +1701,21 @@ def test_zero_fill_rf_spike_ragged_zipper_bonferroni_and_cli_hygiene(tmp_path: P
             kp[s0 : s0 + 64, s0 : s0 + 64] = np.fft.fftshift(np.fft.fft2(vol[:, :, z]))
             zf_clean[:, :, z] = np.abs(np.fft.ifft2(np.fft.ifftshift(kp)))
         p_zfc, _ = write_phantom_nifti(zf_clean, np.diag([2.0 / mult, 2.0 / mult, 2.0, 1.0]), meta, tmp_path / f"zf_clean_{mult}.nii.gz")
-        assert _check(assess_path(p_zfc, preset="t1w-3d"), "rf_spike")["status"] == "pass"
+        assert _check(assess_path(p_zfc, profile_path=_strict_profile(tmp_path, "t1w-3d")), "rf_spike")["status"] == "pass"
     zf_sp = np.zeros((96, 96, 24), dtype=np.float32)
     for z in range(24):
         kp = np.zeros((96, 96), dtype=np.complex128)
         kp[16:80, 16:80] = np.fft.fftshift(np.fft.fft2(v_sp[:, :, z]))
         zf_sp[:, :, z] = np.abs(np.fft.ifft2(np.fft.ifftshift(kp)))
     p_zfs, _ = write_phantom_nifti(zf_sp, np.diag([2.0 / 1.5, 2.0 / 1.5, 2.0, 1.0]), meta, tmp_path / "zf_spike.nii.gz")
-    assert _check(assess_path(p_zfs, preset="t1w-3d"), "rf_spike")["status"] == "fail"
+    assert _check(assess_path(p_zfs, profile_path=_strict_profile(tmp_path, "t1w-3d")), "rf_spike")["status"] == "fail"
 
     # 3. Ragged zero-masked air strip does not false-FAIL zipper_line
     v_rag = vol.copy()
     v_rag[0:20, 0:6, :] = 0.0
     v_rag[10:25, 6, :] = 0.0
     p_rag, _ = write_phantom_nifti(v_rag, aff, meta, tmp_path / "ragged_zero.nii.gz")
-    assert _check(assess_path(p_rag, preset="t1w-3d"), "zipper_line")["status"] == "pass"
+    assert _check(assess_path(p_rag, profile_path=_strict_profile(tmp_path, "t1w-3d")), "zipper_line")["status"] == "pass"
 
     # 4. Whole-volume 4D dropout (both 20% and 0% all-zero volume) never puts -1 in flagged_slices
     vol4, aff4, meta4 = generate_phantom(shape=(48, 48, 16), voxel_sizes_mm=(2.5, 2.5, 2.5), contrast="epi", n_volumes=8, seed=2904)
@@ -1695,7 +1723,7 @@ def test_zero_fill_rf_spike_ragged_zipper_bonferroni_and_cli_hygiene(tmp_path: P
         vd4 = vol4.copy()
         vd4[:, :, :, 4] *= scale
         pd4, _ = write_phantom_nifti(vd4, aff4, meta4, tmp_path / f"wvd_{scale}.nii.gz")
-        rd4 = assess_path(pd4, preset="epi-bold")
+        rd4 = assess_path(pd4, profile_path=_strict_profile(tmp_path, "epi-bold"))
         chk_td = _check(rd4, "temporal_slice_dropout")
         assert chk_td["status"] == "fail"
         assert any(f.get("kind") == "whole_volume_dropout" and f.get("volume") == 4 for f in chk_td["findings"])
@@ -1711,7 +1739,7 @@ def test_zero_fill_rf_spike_ragged_zipper_bonferroni_and_cli_hygiene(tmp_path: P
     d_edup = write_phantom_dicom(
         vol[:, :, :10], (2.0, 2.0, 2.0), meta, tmp_path / "enh_dup_pos", enhanced=True, dicom_ops=[{"op": "duplicate_pos", "slice": 4}], seed=2907
     )
-    assert _check(assess_path(d_edup, preset="t1w-3d"), "missing_slice_header")["status"] == "fail"
+    assert _check(assess_path(d_edup, profile_path=_strict_profile(tmp_path, "t1w-3d")), "missing_slice_header")["status"] == "fail"
 
     # 6. Bonferroni pair strictly preserves warn_z < fail_z even on dense tile grids
     wz_d, fz_d = _bonferroni_pair(3.3, 4.2, 10000, 0.01)
@@ -1849,7 +1877,7 @@ def test_sol_opus_4d_dedup_provenance_bids_spacing_and_ghost_fixes(tmp_path: Pat
         ds.save_as(str(d4_b / f.name))
     assert load_series(d4_a).image_sha256 == load_series(d4_b).image_sha256
     with pytest.raises(ValueError, match="Duplicate reference scans"):
-        calibrate_protocol([d4_a, d4_b], get_preset("epi-bold"), min_scans=2)
+        calibrate_protocol([d4_a, d4_b], _strict_preset("epi-bold"), min_scans=2)
 
     # 2. Strict baseline provenance (load_baseline rejects missing/null algorithm_sha256, tool_version,
     #    missing mask_sha256 key, and non-list warnings!)
@@ -1857,7 +1885,7 @@ def test_sol_opus_4d_dedup_provenance_bids_spacing_and_ghost_fixes(tmp_path: Pat
     for s in (3110, 3111):
         v, a, m = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s)
         refs.append(write_phantom_nifti(v, a, m, tmp_path / f"prov_{s}.nii.gz")[0])
-    base = calibrate_protocol(refs, get_preset("t1w-3d"), min_scans=2)
+    base = calibrate_protocol(refs, _strict_preset("t1w-3d"), min_scans=2)
     for mutate, pat in (
         (lambda b: b.pop("algorithm_sha256"), "algorithm_sha256"),
         (lambda b: b.update({"algorithm_sha256": None}), "algorithm_sha256"),
@@ -1895,7 +1923,7 @@ def test_sol_opus_4d_dedup_provenance_bids_spacing_and_ghost_fixes(tmp_path: Pat
     v_dim_g, _, _, _ = apply_injections(v_dim, a_le, m_le, ["pe-ghost:0.22"], seed=3130)
     v_le[:, :, :, 7] = v_dim_g
     p_le, _ = write_phantom_nifti(v_le, a_le, m_le, tmp_path / "dim_echo_ghost.nii.gz")
-    r_le = assess_path(p_le, preset="epi-bold")
+    r_le = assess_path(p_le, profile_path=_strict_profile(tmp_path, "epi-bold"))
     chk_g = _check(r_le, "pe_ghosting")
     assert chk_g["status"] == "fail"
     assert chk_g["extra"]["evaluated_volumes"] == 8
@@ -1908,7 +1936,7 @@ def test_sol_opus_4d_dedup_provenance_bids_spacing_and_ghost_fixes(tmp_path: Pat
     mask1[24, 24, 10] = 1
     mp1 = tmp_path / "one_vox_mask.nii.gz"
     nib.save(nib.Nifti1Image(mask1, a1), str(mp1))
-    r1 = assess_path(p1, preset="t1w-3d", mask_path=mp1)
+    r1 = assess_path(p1, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=mp1)
     assert _check(r1, "local_signal_void")["status"] == "unavailable"
 
     # 6. 1.7x zero-filled k-space: clean passes rf_spike, injected spike still fails rf_spike
@@ -1923,7 +1951,7 @@ def test_sol_opus_4d_dedup_provenance_bids_spacing_and_ghost_fixes(tmp_path: Pat
             kp[s0 : s0 + 64, s0 : s0 + 64] = np.fft.fftshift(np.fft.fft2(src[:, :, z]))
             arr[:, :, z] = np.abs(np.fft.ifft2(np.fft.ifftshift(kp)))
         pz, _ = write_phantom_nifti(arr, np.diag([2.0 / 1.7, 2.0 / 1.7, 2.0, 1.0]), m_zf, tmp_path / f"zf17_{lbl}.nii.gz")
-        assert _check(assess_path(pz, preset="t1w-3d"), "rf_spike")["status"] == exp
+        assert _check(assess_path(pz, profile_path=_strict_profile(tmp_path, "t1w-3d")), "rf_spike")["status"] == exp
 
 
 def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
@@ -1997,7 +2025,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds.SOPInstanceUID = f"1.2.826.0.1.3680043.10.3203.{c}"
         ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
         ds.save_as(str(d_iso / f"z_mag_{c:04d}.dcm"))
-    r_iso = assess_path(d_iso, preset="t1w-3d")
+    r_iso = assess_path(d_iso, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     assert r_iso.payload["input"]["shape"] == [48, 48, 12]
     assert _check(r_iso, "missing_slice_header")["status"] == "pass"
 
@@ -2018,7 +2046,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
             ds.SOPInstanceUID = f"1.2.826.0.1.3680043.10.3204.{c}"
             ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
             ds.save_as(str(d_en4 / f"e_{c:04d}.dcm"))
-    r_en4 = assess_path(d_en4, preset="epi-bold")
+    r_en4 = assess_path(d_en4, profile_path=_strict_profile(tmp_path, "epi-bold"))
     chk_td = _check(r_en4, "temporal_slice_dropout")
     assert chk_td["status"] == "pass" and len(chk_td["extra"]["evaluated_groups"]) == 2
 
@@ -2031,7 +2059,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds = pydicom.dcmread(str(f))
         ds.AcquisitionNumber = idx
         ds.save_as(str(f))
-    r_psd = assess_path(d_ps_drop, preset="t1w-3d")
+    r_psd = assess_path(d_ps_drop, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     hdr_psd = _check(r_psd, "missing_slice_header")
     assert hdr_psd["status"] == "fail" and hdr_psd["value"]["missing_estimated"] == 1
 
@@ -2043,7 +2071,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds = pydicom.dcmread(str(f))
         ds.AcquisitionNumber = idx
         ds.save_as(str(f))
-    r_psdup = assess_path(d_ps_dup, preset="t1w-3d")
+    r_psdup = assess_path(d_ps_dup, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     assert _check(r_psdup, "missing_slice_header")["value"]["duplicate_positions"] >= 1
 
     # 4c. Clean 4D with AcquisitionNumber = InstanceNumber -> loads as 4D and passes header QC
@@ -2053,7 +2081,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds.AcquisitionNumber = idx
         ds.TemporalPositionIdentifier = 1
         ds.save_as(str(f))
-    r_ps4 = assess_path(d_ps_4d, preset="epi-bold")
+    r_ps4 = assess_path(d_ps_4d, profile_path=_strict_profile(tmp_path, "epi-bold"))
     assert r_ps4.payload["input"]["shape"] == [48, 48, 10, 4]
     assert _check(r_ps4, "missing_slice_header")["status"] == "pass"
 
@@ -2063,12 +2091,12 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
     v_za[air_m, :] = 0.0
     v_g1, _, _, _ = apply_injections(v_za[:, :, :, 5].copy(), a_za, m_za, ["pe-ghost:0.22"], seed=3208)
     v_za[:, :, :, 5] = v_g1
-    r_za = assess_path(write_phantom_nifti(v_za, a_za, m_za, tmp_path / "za_ghost.nii.gz")[0], preset="epi-bold")
+    r_za = assess_path(write_phantom_nifti(v_za, a_za, m_za, tmp_path / "za_ghost.nii.gz")[0], profile_path=_strict_profile(tmp_path, "epi-bold"))
     assert _check(r_za, "pe_ghosting")["status"] == "fail"
 
     # 6. Malformed baseline with non-finite leave_one_out_fpr rejected by load_baseline
     refs = [write_phantom_nifti(*generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s), tmp_path / f"loo_{s}.nii.gz")[0] for s in (3210, 3211)]
-    base = calibrate_protocol(refs, get_preset("t1w-3d"), min_scans=2)
+    base = calibrate_protocol(refs, _strict_preset("t1w-3d"), min_scans=2)
     base_nan = dict(base, leave_one_out_fpr=float("nan"))
     bp = tmp_path / "nan_loo.json"
     bp.write_text(json.dumps(base_nan, allow_nan=True), encoding="utf-8")
@@ -2078,7 +2106,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
     # 7. Moderate RF spike retains 'fail' severity across 1.0x, 1.25x, 1.5x, 1.7x, 2.0x zero-fill
     v_sp0, a_sp0, m_sp0 = generate_phantom(shape=(64, 64, 16), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3220)
     v_sp1, _, _, _ = apply_injections(v_sp0, a_sp0, m_sp0, ["rf-spike:8:0.12"], seed=3220)
-    assert _check(assess_path(write_phantom_nifti(v_sp1, a_sp0, m_sp0, tmp_path / "sp_1x.nii.gz")[0], preset="t1w-3d"), "rf_spike")["status"] == "fail"
+    assert _check(assess_path(write_phantom_nifti(v_sp1, a_sp0, m_sp0, tmp_path / "sp_1x.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d")), "rf_spike")["status"] == "fail"
     for mult in (1.25, 1.5, 1.7, 2.0):
         nx2 = int(round(64 * mult))
         s0 = (nx2 - 64) // 2
@@ -2088,7 +2116,7 @@ def test_round2_sol_opus_edge_cases(tmp_path: Path) -> None:
             kp[s0 : s0 + 64, s0 : s0 + 64] = np.fft.fftshift(np.fft.fft2(v_sp1[:, :, z]))
             arr[:, :, z] = np.abs(np.fft.ifft2(np.fft.ifftshift(kp)))
         assert _check(
-            assess_path(write_phantom_nifti(arr, np.diag([2.0 / mult, 2.0 / mult, 2.0, 1.0]), m_sp0, tmp_path / f"sp_{mult}x.nii.gz")[0], preset="t1w-3d"),
+            assess_path(write_phantom_nifti(arr, np.diag([2.0 / mult, 2.0 / mult, 2.0, 1.0]), m_sp0, tmp_path / f"sp_{mult}x.nii.gz")[0], profile_path=_strict_profile(tmp_path, "t1w-3d")),
             "rf_spike",
         )["status"] == "fail"
 
@@ -2124,7 +2152,7 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
     s_ph = load_series(d_ph)
     assert s_ph.metadata["InPlanePhaseEncodingDirection"] == "COL"
     assert s_ph.pe_axis == 0
-    assert _check(assess(s_ph, get_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
+    assert _check(assess(s_ph, _strict_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
 
     # 1b. Partial-TE --echo 2 (Echo 1 TE=8ms, Echo 2 no TE) -> EchoTimeMs is None (does not inherit 8ms)
     vol, aff, meta = generate_phantom(shape=(48, 48, 12), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3303)
@@ -2165,7 +2193,7 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
     s_mte = load_series(d_mte, echo_index=1)
     assert list(s_mte.data.shape) == [48, 48, 12]
     assert s_mte.metadata["EchoTimeMs"] == 8.0
-    assert _check(assess(s_mte, get_preset("t1w-3d")), "missing_slice_header")["status"] == "pass"
+    assert _check(assess(s_mte, _strict_preset("t1w-3d")), "missing_slice_header")["status"] == "pass"
 
     # 3a. 4D per-slice AcquisitionNumber WITH per-volume TemporalPositionIdentifier -> 4 clean volumes
     vol4, aff4, meta4 = generate_phantom(shape=(48, 48, 16), voxel_sizes_mm=(2.5, 2.5, 2.5), contrast="epi", n_volumes=4, seed=3306)
@@ -2175,7 +2203,7 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds = pydicom.dcmread(str(f))
         ds.AcquisitionNumber = idx
         ds.save_as(str(f))
-    r_tpi = assess_path(d_tpi, preset="epi-bold")
+    r_tpi = assess_path(d_tpi, profile_path=_strict_profile(tmp_path, "epi-bold"))
     assert r_tpi.payload["input"]["shape"] == list(vol4.shape)
     assert _check(r_tpi, "missing_slice_header")["status"] == "pass"
 
@@ -2189,7 +2217,7 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
         ds.InstanceNumber = idx
         ds.save_as(str(f))
     files_const[20].unlink()  # drop 1 frame from volume 2 -> 63 frames
-    r_const = assess_path(d_const, preset="epi-bold")
+    r_const = assess_path(d_const, profile_path=_strict_profile(tmp_path, "epi-bold"))
     hdr_const = _check(r_const, "missing_slice_header")
     assert hdr_const["status"] == "fail"
     assert hdr_const["value"]["missing_estimated"] == 1
@@ -2200,7 +2228,7 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
     air_m = v_za[:, :, :, 0] < float(np.percentile(v_za[:, :, :, 0], 95)) * 0.14
     v_za[air_m, :] = 0.0
     p_clean_za = write_phantom_nifti(v_za.copy(), a_za, m_za, tmp_path / "za_clean_air.nii.gz")[0]
-    prof_air = get_preset("epi-bold")
+    prof_air = _strict_preset("epi-bold")
     prof_air["geometry"]["background"] = "air"
     r_za_clean_air = assess(load_series(p_clean_za), prof_air)
     assert _check(r_za_clean_air, "pe_ghosting")["status"] == "unavailable"
@@ -2208,12 +2236,12 @@ def test_round3_sol_opus_edge_cases(tmp_path: Path) -> None:
     v_za_1sl = v_za.copy()
     v_za_1sl[:, :, 8, 3] = v_za_1sl[:, :, 8, 3] + 0.22 * np.roll(v_za_1sl[:, :, 8, 3], shift=32, axis=0)
     p_za_1sl = write_phantom_nifti(v_za_1sl, a_za, m_za, tmp_path / "za_1sl_ghost.nii.gz")[0]
-    assert _check(assess(load_series(p_za_1sl), get_preset("epi-bold")), "pe_ghosting")["status"] == "fail"
+    assert _check(assess(load_series(p_za_1sl), _strict_preset("epi-bold")), "pe_ghosting")["status"] == "fail"
     assert _check(assess(load_series(p_za_1sl), prof_air), "pe_ghosting")["status"] == "fail"
 
     # 5. Huge integer 10**400 in baseline leave_one_out_fpr or stat block raises ValueError (not OverflowError)
     refs = [write_phantom_nifti(*generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s), tmp_path / f"huge_{s}.nii.gz")[0] for s in (3310, 3311)]
-    base = calibrate_protocol(refs, get_preset("t1w-3d"), min_scans=2)
+    base = calibrate_protocol(refs, _strict_preset("t1w-3d"), min_scans=2)
     bp_huge = tmp_path / "huge_loo.json"
     bp_huge.write_text(json.dumps(dict(base, leave_one_out_fpr=10**400)), encoding="utf-8")
     with pytest.raises(ValueError, match="leave_one_out_fpr"):
@@ -2263,7 +2291,7 @@ def test_round4_sol_edge_cases(tmp_path: Path) -> None:
     s_sc = load_series(d_root)
     assert s_sc.metadata["InPlanePhaseEncodingDirection"] == "COL"
     assert s_sc.pe_axis == 0
-    assert _check(assess(s_sc, get_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
+    assert _check(assess(s_sc, _strict_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
 
     # 2. One missing EchoNumbers tag on a complete 12-slice stack with consistent EchoTime=8.0
     vol, aff, meta = generate_phantom(shape=(48, 48, 12), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3403)
@@ -2279,7 +2307,7 @@ def test_round4_sol_edge_cases(tmp_path: Path) -> None:
         ds.save_as(str(f))
     s_men = load_series(d_men, echo_index=1)
     assert list(s_men.data.shape) == [48, 48, 12]
-    assert _check(assess(s_men, get_preset("t1w-3d")), "missing_slice_header")["status"] == "pass"
+    assert _check(assess(s_men, _strict_preset("t1w-3d")), "missing_slice_header")["status"] == "pass"
 
     # 3. Slice-major numbering (k_rep=4) with 1 frame dropped from volume 2 -> [16, 15, 16, 16]
     vol4, aff4, meta4 = generate_phantom(shape=(48, 48, 16), voxel_sizes_mm=(2.5, 2.5, 2.5), contrast="epi", n_volumes=4, seed=3404)
@@ -2311,7 +2339,7 @@ def test_round4_sol_edge_cases(tmp_path: Path) -> None:
         for gk in sorted({r.group_key for r in s_sm.frames})
     ]
     assert group_counts == [16, 15, 16, 16], f"Expected [16, 15, 16, 16], got {group_counts}"
-    hdr_sm = _check(assess(s_sm, get_preset("epi-bold")), "missing_slice_header")
+    hdr_sm = _check(assess(s_sm, _strict_preset("epi-bold")), "missing_slice_header")
     assert hdr_sm["status"] == "fail"
     assert hdr_sm["value"]["missing_estimated"] == 1
 
@@ -2334,12 +2362,12 @@ def test_open_dataset_consensus_improvements(tmp_path: Path) -> None:
     vol_taper[30:34, 30:34, 29] = vol[30:34, 30:34, 20]
     vol_taper[:, :, 30:] = 0.0
     p_tap, _ = write_phantom_nifti(vol_taper, aff, meta, tmp_path / "taper.nii.gz")
-    assert _check(assess_path(p_tap, preset="t1w-3d"), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_tap, profile_path=_strict_profile(tmp_path, "t1w-3d")), "blank_slice")["status"] == "pass"
 
     vol_drop = vol.copy()
     vol_drop[:, :, 16] *= 0.01  # interior foreground dropout with tissue on both sides
     p_drp, _ = write_phantom_nifti(vol_drop, aff, meta, tmp_path / "int_drop.nii.gz")
-    assert _check(assess_path(p_drp, preset="t1w-3d"), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_drp, profile_path=_strict_profile(tmp_path, "t1w-3d")), "blank_slice")["status"] == "fail"
 
     # 2. Sagittal NIfTI with stale dim_info=(1,0,2) and DICOM IOP+InPlanePE=ROW -> resolves (slice=0, pe=1)
     # Build sagittal phantom: slice axis=0 (len 24), PE axis=1 (len 64), RO axis=2 (len 64)
@@ -2369,12 +2397,12 @@ def test_open_dataset_consensus_improvements(tmp_path: Path) -> None:
     assert s_sag.metadata["SliceAxisSource"] == "dicom_iop"
     assert s_sag.metadata["PhaseEncodeAxisSource"] == "dicom_iop"
     assert any("conflicts" in w for w in s_sag.warnings)
-    assert _check(assess(s_sag, get_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
+    assert _check(assess(s_sag, _strict_preset("t1w-3d")), "pe_ghosting")["status"] == "fail"
 
     # 3. Axis-free air-shadow motion ratio + global EFC detect global motion WITHOUT a baseline
     vol_m, aff_m, meta_m = generate_phantom(shape=(64, 64, 32), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3503)
     p_clean_m, _ = write_phantom_nifti(vol_m, aff_m, meta_m, tmp_path / "clean_m.nii.gz")
-    r_clean_m = assess_path(p_clean_m, preset="t1w-3d")
+    r_clean_m = assess_path(p_clean_m, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     blur_clean = _check(r_clean_m, "local_blur")
     assert blur_clean["status"] == "pass"
     assert blur_clean["extra"]["air_shadow_motion_ratio"] is not None
@@ -2384,7 +2412,7 @@ def test_open_dataset_consensus_improvements(tmp_path: Path) -> None:
 
     # Smear motion energy into single-axis air shadow along axis 1 (outside unshadowed corners)
     vol_mot = vol_m.copy()
-    masks_m = build_masks(load_series(p_clean_m), get_preset("t1w-3d"))
+    masks_m = build_masks(load_series(p_clean_m), _strict_preset("t1w-3d"))
     bg_m = masks_m["bg_mask"]
     hull_m = masks_m["body_hull"]
     p0 = np.any(hull_m, axis=0)[None, :, :]
@@ -2393,14 +2421,14 @@ def test_open_dataset_consensus_improvements(tmp_path: Path) -> None:
     only1 = bg_m & p1 & (~p0) & (~p2)
     vol_mot[only1] = np.maximum(vol_mot[only1] * 4.5, 0.08 * float(np.percentile(vol_m, 95)))
     p_mot, _ = write_phantom_nifti(vol_mot, aff_m, meta_m, tmp_path / "air_shadow_mot.nii.gz")
-    r_mot = assess_path(p_mot, preset="t1w-3d")
+    r_mot = assess_path(p_mot, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     blur_mot = _check(r_mot, "local_blur")
     assert blur_mot["status"] == "warn"
     assert blur_mot["extra"]["air_shadow_motion_ratio"] >= 3.3
     assert blur_mot["extra"]["global_efc"] > efc_clean
     assert any(f.get("kind") == "air_shadow_motion_artifact" for f in blur_mot["findings"])
     # Explicit opt-in air_shadow_fail promotes the same artifact to FAIL
-    prof_asr_fail = get_preset("t1w-3d")
+    prof_asr_fail = _strict_preset("t1w-3d")
     prof_asr_fail["checks"]["local_blur"]["air_shadow_fail"] = 3.30
     r_mot_fail = assess(load_series(p_mot), prof_asr_fail)
     assert _check(r_mot_fail, "local_blur")["status"] == "fail"
@@ -2410,7 +2438,7 @@ def test_open_dataset_consensus_improvements(tmp_path: Path) -> None:
         write_phantom_nifti(*generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s), tmp_path / f"cal_{s}.nii.gz")[0]
         for s in (3510, 3511, 3512)
     ]
-    base = calibrate_protocol(refs, get_preset("t1w-3d"), min_scans=3)
+    base = calibrate_protocol(refs, _strict_preset("t1w-3d"), min_scans=3)
     assert "leave_one_out_warn_or_fail_rate" in base
     assert 0.0 <= base["leave_one_out_warn_or_fail_rate"] <= 1.0
     assert "global_efc" in base["metrics"]
@@ -2475,11 +2503,11 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
     # Inject a subtle localized noise patch so max_z is nontrivial
     vol_f_inj, _, _, _ = apply_injections(vol_f.copy(), aff_f, meta_f, ["local-noise:0.15"], seed=3603)
     p_f0, _ = write_phantom_nifti(vol_f_inj, aff_f, meta_f, tmp_path / "flip_orig.nii.gz")
-    r_f0 = assess_path(p_f0, preset="t1w-3d")
+    r_f0 = assess_path(p_f0, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     nz_0 = _check(r_f0, "local_noise")["value"]
     for axis in (0, 1, 2):
         p_fi, _ = write_phantom_nifti(np.flip(vol_f_inj, axis=axis).copy(), aff_f, meta_f, tmp_path / f"flip_ax{axis}.nii.gz")
-        r_fi = assess_path(p_fi, preset="t1w-3d")
+        r_fi = assess_path(p_fi, profile_path=_strict_profile(tmp_path, "t1w-3d"))
         assert r_fi.payload["verdict"] == r_f0.payload["verdict"]
         assert abs(float(_check(r_fi, "local_noise")["value"]) - float(nz_0)) < 1e-6
 
@@ -2494,18 +2522,18 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
     rad_field = 1.0 + 4.0 * np.exp(-2.0 * (gx**2 + gy**2 + gz**2))
     vol_rad = (vol_r * rad_field).astype(np.float32)
     p_rad, _ = write_phantom_nifti(vol_rad, aff_r, meta_r, tmp_path / "radial_recv.nii.gz")
-    r_rad = assess_path(p_rad, preset="t1w-3d")
+    r_rad = assess_path(p_rad, profile_path=_strict_profile(tmp_path, "t1w-3d"))
     blur_rad = _check(r_rad, "local_blur")
     assert blur_rad["status"] == "pass"
     assert float(blur_rad["extra"]["air_shadow_motion_ratio"]) < 1.8
-    assert get_preset("t2w-2d")["checks"]["local_blur"]["air_shadow_warn"] is None
-    assert get_preset("t2w-2d")["checks"]["local_blur"]["air_shadow_fail"] is None
+    assert _strict_preset("t2w-2d")["checks"]["local_blur"]["air_shadow_warn"] is None
+    assert _strict_preset("t2w-2d")["checks"]["local_blur"]["air_shadow_fail"] is None
 
     # 4. 4D tapering crown passes blank_slice; edge-adjacent 2%-scaled interior slice fails blank_slice
     v4_t, aff4, m4 = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), contrast="epi", n_volumes=4, seed=3605)
     v4_t = v4_t[:, :, :, :4].copy()
     p_4t, _ = write_phantom_nifti(v4_t, aff4, m4, tmp_path / "taper_4d.nii.gz")
-    assert _check(assess_path(p_4t, preset="epi-bold"), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_4t, profile_path=_strict_profile(tmp_path, "epi-bold")), "blank_slice")["status"] == "pass"
 
     vol_e, aff_e, meta_e = generate_phantom(shape=(64, 64, 32), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3606)
     fg_counts = [int(np.count_nonzero(vol_e[:, :, z] > 0.25 * np.percentile(vol_e, 95))) for z in range(32)]
@@ -2515,14 +2543,14 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
     vol_e_drop = vol_e.copy()
     vol_e_drop[:, :, edge_adj_z] *= 0.02
     p_ed, _ = write_phantom_nifti(vol_e_drop, aff_e, meta_e, tmp_path / "edge_adj_drop.nii.gz")
-    assert _check(assess_path(p_ed, preset="t1w-3d"), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_ed, profile_path=_strict_profile(tmp_path, "t1w-3d")), "blank_slice")["status"] == "fail"
 
     # 5. Deep 95% smooth cortical coil dropout FAILS local_signal_void, while a small shallow
     #    peripheral shading shelf (min_rel_field > 0.30, no deep core) does NOT false-FAIL
     vol_c, aff_c, meta_c = generate_phantom(shape=(96, 96, 64), voxel_sizes_mm=(1.5, 1.5, 1.5), seed=3607)
     vol_c_drop, _, _, _ = apply_injections(vol_c.copy(), aff_c, meta_c, ["signal-void:0.05"], seed=3608)
     p_cd, _ = write_phantom_nifti(vol_c_drop, aff_c, meta_c, tmp_path / "cortical_drop95.nii.gz")
-    assert _check(assess_path(p_cd, preset="t1w-3d"), "local_signal_void")["status"] == "fail"
+    assert _check(assess_path(p_cd, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail"
 
     # Shallow peripheral dim spot (retains 55% intensity) must not false-FAIL
     vol_sh = vol_c.copy()
@@ -2530,7 +2558,7 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
     d2_sh = (gxc - 22) ** 2 + (gyc - 48) ** 2 + (gzc - 32) ** 2
     vol_sh = (vol_sh * (1.0 - 0.45 * np.exp(-0.5 * d2_sh / (8.0**2)))).astype(np.float32)
     p_sh, _ = write_phantom_nifti(vol_sh, aff_c, meta_c, tmp_path / "shallow_periph.nii.gz")
-    assert _check(assess_path(p_sh, preset="t1w-3d"), "local_signal_void")["status"] != "fail"
+    assert _check(assess_path(p_sh, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] != "fail"
 
     # 6. Calibration orthogonal variance decomposition (no sqrt(2) double-counting) + baseline validation
     stat_const = _fit_robust_stats([np.zeros(10), np.ones(10), np.full(10, 2.0)], floor=0.01)
@@ -2540,7 +2568,7 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
         write_phantom_nifti(*generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=s), tmp_path / f"cv_{s}.nii.gz")[0]
         for s in (3610, 3611, 3612)
     ]
-    base_v = calibrate_protocol(refs_v, get_preset("t1w-3d"), min_scans=3)
+    base_v = calibrate_protocol(refs_v, _strict_preset("t1w-3d"), min_scans=3)
     bad_nscans = json.loads(json.dumps(base_v))
     bad_nscans["metrics"]["log_noise_proxy"]["global"]["n_scans"] = 99
     with pytest.raises(ValueError, match="n_scans"):
@@ -2587,10 +2615,10 @@ def test_opus_sol_consensus_review_fixes(tmp_path: Path) -> None:
 
     # 8. Mutating LoadedSeries.data in-place between two assess() calls does not use a stale 4D ref cache
     s_mut = load_series(p_4t)
-    r_mut1 = assess(s_mut, get_preset("epi-bold"))
+    r_mut1 = assess(s_mut, _strict_preset("epi-bold"))
     assert _check(r_mut1, "blank_slice")["status"] == "pass"
     s_mut.data[:, :, 12, :] = 0.0
-    r_mut2 = assess(s_mut, get_preset("epi-bold"))
+    r_mut2 = assess(s_mut, _strict_preset("epi-bold"))
     assert _check(r_mut2, "blank_slice")["status"] == "fail"
 
 
@@ -2743,7 +2771,7 @@ def test_round3_opus_sol_fixes(tmp_path: Path) -> None:
     for frac in ("0.15", "0.02", "0.01", "0.005", "0.001", "0.0"):
         vi, ai, mi, _ = apply_injections(v_m.copy(), a_m, m_m, [f"signal-void:{frac}"], seed=4211)
         pi, _ = write_phantom_nifti(vi, ai, mi, tmp_path / f"sv4211_{frac}.nii.gz")
-        assert _check(assess_path(pi, preset="t1w-3d"), "local_signal_void")["status"] == "fail", f"frac={frac}"
+        assert _check(assess_path(pi, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail", f"frac={frac}"
 
     # 4. External mask scopes blank_slice stats: zeroing masked interior slice FAILS, out-of-mask NaN PASSES (Sol P2-2)
     v_ex, a_ex, m_ex = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=3804)
@@ -2755,19 +2783,19 @@ def test_round3_opus_sol_fixes(tmp_path: Path) -> None:
     v_zero_in = v_ex.copy()
     v_zero_in[:, :, 12][ext_m[:, :, 12] > 0] = 0.0
     p_zi, _ = write_phantom_nifti(v_zero_in, a_ex, m_ex, tmp_path / "zero_in_mask.nii.gz")
-    assert _check(assess_path(p_zi, preset="t1w-3d", mask_path=p_em), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_zi, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_em), "blank_slice")["status"] == "fail"
     # Case B: NaN strictly outside external mask -> PASS
     v_nan_out = v_ex.astype(np.float32).copy()
     v_nan_out[0, 0, 12] = np.nan
     p_no, _ = write_phantom_nifti(v_nan_out, a_ex, m_ex, tmp_path / "nan_out_mask.nii.gz")
-    assert _check(assess_path(p_no, preset="t1w-3d", mask_path=p_em), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_no, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_em), "blank_slice")["status"] == "pass"
 
     # 5. PE blur halo pe-motion:2 at 80x80x48 (2mm) across 3 seeds PASSES local_signal_void (Opus P2-1)
     for sd in (1, 2, 3):
         vp2, ap2, mp2 = generate_phantom(shape=(80, 80, 48), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=sd)
         vp2_i, ap2_i, mp2_i, _ = apply_injections(vp2.copy(), ap2, mp2, ["pe-motion:2"], seed=sd)
         pp2, _ = write_phantom_nifti(vp2_i, ap2_i, mp2_i, tmp_path / f"pm2_s{sd}.nii.gz")
-        assert _check(assess_path(pp2, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
+        assert _check(assess_path(pp2, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
 
 
 # =============================================================================
@@ -2781,8 +2809,8 @@ def test_round4_opus_sol_fixes(tmp_path: Path) -> None:
     v_cv, _, _, _ = apply_injections(v_c.copy(), a_c, m_c, ["signal-void:0.01"], seed=4211)
     p_cc, _ = write_phantom_nifti(v_c[15:, :, :], a_c, m_c, tmp_path / "crop15_clean.nii.gz")
     p_cv, _ = write_phantom_nifti(v_cv[15:, :, :], a_c, m_c, tmp_path / "crop15_void001.nii.gz")
-    assert _check(assess_path(p_cc, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
-    assert _check(assess_path(p_cv, preset="t1w-3d"), "local_signal_void")["status"] == "fail"
+    assert _check(assess_path(p_cc, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_cv, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail"
 
     # 2. External-mask nonfinite scoping in 3D (single in-mask NaN FAILS) and 4D
     #    (out-of-mask NaN PASSES both blank_slice and temporal_slice_dropout; in-mask NaN FAILS) (Sol P2-2)
@@ -2795,7 +2823,7 @@ def test_round4_opus_sol_fixes(tmp_path: Path) -> None:
     v_nan_in = v_3d.astype(np.float32).copy()
     v_nan_in[20, 20, 12] = np.nan
     p_ni, _ = write_phantom_nifti(v_nan_in, a_3d, m_3d, tmp_path / "nan_in_3d.nii.gz")
-    assert _check(assess_path(p_ni, preset="t1w-3d", mask_path=p_m3), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_ni, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_m3), "blank_slice")["status"] == "fail"
 
     v_4d, a_4d, m_4d = generate_phantom(shape=(40, 40, 16), voxel_sizes_mm=(2.5, 2.5, 2.5), contrast="epi", n_volumes=6, seed=4102)
     ext_4d = np.zeros(v_4d.shape[:3], dtype=np.uint8)
@@ -2806,14 +2834,14 @@ def test_round4_opus_sol_fixes(tmp_path: Path) -> None:
     v_4d_out = v_4d.astype(np.float32).copy()
     v_4d_out[0, 0, 8, 2] = np.nan
     p_4o, _ = write_phantom_nifti(v_4d_out, a_4d, m_4d, tmp_path / "nan_out_4d.nii.gz")
-    r_4o = assess_path(p_4o, preset="epi-bold", mask_path=p_m4)
+    r_4o = assess_path(p_4o, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_m4)
     assert _check(r_4o, "blank_slice")["status"] == "pass"
     assert _check(r_4o, "temporal_slice_dropout")["status"] == "pass"
 
     v_4d_in = v_4d.astype(np.float32).copy()
     v_4d_in[18, 18, 8, 2] = np.nan
     p_4i, _ = write_phantom_nifti(v_4d_in, a_4d, m_4d, tmp_path / "nan_in_4d.nii.gz")
-    r_4i = assess_path(p_4i, preset="epi-bold", mask_path=p_m4)
+    r_4i = assess_path(p_4i, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_m4)
     assert _check(r_4i, "blank_slice")["status"] == "fail"
     assert _check(r_4i, "temporal_slice_dropout")["status"] == "fail"
 
@@ -2825,14 +2853,14 @@ def test_round4_opus_sol_fixes(tmp_path: Path) -> None:
     p_g3 = tmp_path / "gap_m3.nii.gz"
     nib.save(nib.Nifti1Image(gap_3d, a_3d), str(p_g3))
     p_clean3, _ = write_phantom_nifti(v_3d, a_3d, m_3d, tmp_path / "clean_3d_gap.nii.gz")
-    assert _check(assess_path(p_clean3, preset="t1w-3d", mask_path=p_g3), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_clean3, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_g3), "blank_slice")["status"] == "pass"
 
     gap_4d = ext_4d.copy()
     gap_4d[:, :, 8] = 0  # single empty interior mask plane in 4D
     p_g4 = tmp_path / "gap_m4.nii.gz"
     nib.save(nib.Nifti1Image(gap_4d, a_4d), str(p_g4))
     p_clean4, _ = write_phantom_nifti(v_4d, a_4d, m_4d, tmp_path / "clean_4d_gap.nii.gz")
-    r_g4 = assess_path(p_clean4, preset="epi-bold", mask_path=p_g4)
+    r_g4 = assess_path(p_clean4, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_g4)
     assert _check(r_g4, "blank_slice")["status"] == "pass"
     assert _check(r_g4, "temporal_slice_dropout")["status"] == "pass"
 
@@ -2882,8 +2910,8 @@ def test_round5_opus_sol_fixes(tmp_path: Path) -> None:
     v_cv, _, _, _ = apply_injections(v_c.copy(), a_c, m_c, ["signal-void:0.01"], seed=4211)
     p_cc17, _ = write_phantom_nifti(v_c[17:, :, :], a_c, m_c, tmp_path / "crop17_clean.nii.gz")
     p_cv17, _ = write_phantom_nifti(v_cv[17:, :, :], a_c, m_c, tmp_path / "crop17_void001.nii.gz")
-    assert _check(assess_path(p_cc17, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
-    assert _check(assess_path(p_cv17, preset="t1w-3d"), "local_signal_void")["status"] == "fail"
+    assert _check(assess_path(p_cc17, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_cv17, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail"
 
     # 2. One-voxel external-mask planes (two-slab bridge + stacked spheres) PASS intact 3D/4D
     #    and FAIL when that 1-voxel plane is zeroed (Opus P2-1, Sol P2-2)
@@ -2895,12 +2923,12 @@ def test_round5_opus_sol_fixes(tmp_path: Path) -> None:
     p_m1 = tmp_path / "mask_1vox_3d.nii.gz"
     nib.save(nib.Nifti1Image(m_1v, a3), str(p_m1))
     p_v3, _ = write_phantom_nifti(v3, a3, m3, tmp_path / "clean_1vox_3d.nii.gz")
-    assert _check(assess_path(p_v3, preset="t1w-3d", mask_path=p_m1), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_v3, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_m1), "blank_slice")["status"] == "pass"
 
     v3_z = v3.copy()
     v3_z[24, 24, 11] = 0.0
     p_v3z, _ = write_phantom_nifti(v3_z, a3, m3, tmp_path / "zero_1vox_3d.nii.gz")
-    assert _check(assess_path(p_v3z, preset="t1w-3d", mask_path=p_m1), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_v3z, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_m1), "blank_slice")["status"] == "fail"
 
     v4, a4, m4 = generate_phantom(shape=(40, 40, 16), voxel_sizes_mm=(2.5, 2.5, 2.5), contrast="epi", n_volumes=8, seed=4202)
     m_1v4 = np.zeros(v4.shape[:3], dtype=np.uint8)
@@ -2910,7 +2938,7 @@ def test_round5_opus_sol_fixes(tmp_path: Path) -> None:
     p_m14 = tmp_path / "mask_1vox_4d.nii.gz"
     nib.save(nib.Nifti1Image(m_1v4, a4), str(p_m14))
     p_v4, _ = write_phantom_nifti(v4, a4, m4, tmp_path / "clean_1vox_4d.nii.gz")
-    assert _check(assess_path(p_v4, preset="epi-bold", mask_path=p_m14), "blank_slice")["status"] == "pass"
+    assert _check(assess_path(p_v4, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_m14), "blank_slice")["status"] == "pass"
 
     # 3. 95% transient signal loss on a 4-voxel external-mask ROI plane FAILS temporal_slice_dropout (Sol P2-3)
     m_4v = np.zeros(v4.shape[:3], dtype=np.uint8)
@@ -2922,7 +2950,7 @@ def test_round5_opus_sol_fixes(tmp_path: Path) -> None:
     v4_drop = v4.copy()
     v4_drop[:, :, 8, 3] *= 0.05  # 95% transient signal drop on volume 3, slice 8
     p_v4d, _ = write_phantom_nifti(v4_drop, a4, m4, tmp_path / "drop_4vox_4d.nii.gz")
-    r_v4d = assess_path(p_v4d, preset="epi-bold", mask_path=p_m4v)
+    r_v4d = assess_path(p_v4d, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_m4v)
     assert _check(r_v4d, "temporal_slice_dropout")["status"] == "fail"
 
     # 4. Incomplete slice-major DICOM block [67, 75, 85, 88] (span==full_span but non-step-congruent)
@@ -2963,7 +2991,7 @@ def test_round5_opus_sol_fixes(tmp_path: Path) -> None:
     v3_allnan = v3.astype(np.float32).copy()
     v3_allnan[m_1v > 0] = np.nan
     p_an, _ = write_phantom_nifti(v3_allnan, a3, m3, tmp_path / "allnan_roi.nii.gz")
-    r_an = assess_path(p_an, preset="t1w-3d", mask_path=p_m1)
+    r_an = assess_path(p_an, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_m1)
     assert _check(r_an, "blank_slice")["status"] == "fail"
 
 
@@ -2979,8 +3007,8 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     for crop_x in (19, 20):
         p_cc, _ = write_phantom_nifti(v_c[crop_x:, :, :], a_c, m_c, tmp_path / f"crop{crop_x}_clean.nii.gz")
         p_cv, _ = write_phantom_nifti(v_cv[crop_x:, :, :], a_c, m_c, tmp_path / f"crop{crop_x}_void001.nii.gz")
-        assert _check(assess_path(p_cc, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
-        assert _check(assess_path(p_cv, preset="t1w-3d"), "local_signal_void")["status"] == "fail"
+        assert _check(assess_path(p_cc, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
+        assert _check(assess_path(p_cv, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail"
 
     # 2. Whole-brain external mask on 4D BOLD with a jittered sparse terminal edge plane PASSES
     #    temporal_slice_dropout (Opus P2), and zeroed 4D 1-voxel bridge FAILS (Opus P3)
@@ -2996,7 +3024,7 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     p_bm = tmp_path / "brain_mask_4d.nii.gz"
     nib.save(nib.Nifti1Image(bm, a4), str(p_bm))
     p_v4j, _ = write_phantom_nifti(v4_jit, a4, m4, tmp_path / "bold_edge_jitter.nii.gz")
-    assert _check(assess_path(p_v4j, preset="epi-bold", mask_path=p_bm), "temporal_slice_dropout")["status"] == "pass"
+    assert _check(assess_path(p_v4j, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_bm), "temporal_slice_dropout")["status"] == "pass"
 
     m_br4 = np.zeros(v4.shape[:3], dtype=np.uint8)
     m_br4[12:28, 12:28, 4:7] = 1
@@ -3007,7 +3035,7 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     v4_zbr = v4.copy()
     v4_zbr[20, 20, 7, 4] = 0.0
     p_v4zb, _ = write_phantom_nifti(v4_zbr, a4, m4, tmp_path / "zero_1vox_bridge_4d.nii.gz")
-    assert _check(assess_path(p_v4zb, preset="epi-bold", mask_path=p_br4), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_v4zb, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_br4), "blank_slice")["status"] == "fail"
 
     # 3. Zeroed terminal 1-voxel ROI plane FAILS in both 3D and 4D (Sol P2-2)
     v3, a3, m3 = generate_phantom(shape=(48, 48, 24), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=4302)
@@ -3019,7 +3047,7 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     v3_zt = v3.copy()
     v3_zt[24, 24, 6] = 0.0
     p_v3zt, _ = write_phantom_nifti(v3_zt, a3, m3, tmp_path / "zero_term_3d.nii.gz")
-    assert _check(assess_path(p_v3zt, preset="t1w-3d", mask_path=p_mt3), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_v3zt, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_mt3), "blank_slice")["status"] == "fail"
 
     m_term4 = np.zeros(v4.shape[:3], dtype=np.uint8)
     m_term4[20, 20, 4] = 1  # terminal 1-voxel first ROI plane in 4D
@@ -3029,7 +3057,7 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     v4_zt = v4.copy()
     v4_zt[20, 20, 4, 2] = 0.0
     p_v4zt, _ = write_phantom_nifti(v4_zt, a4, m4, tmp_path / "zero_term_4d.nii.gz")
-    assert _check(assess_path(p_v4zt, preset="epi-bold", mask_path=p_mt4), "blank_slice")["status"] == "fail"
+    assert _check(assess_path(p_v4zt, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_mt4), "blank_slice")["status"] == "fail"
 
     # 4. Incomplete DICOM blocks with missing or duplicate InstanceNumber ([67, None, 85, 88] and [67, 67, 85, 88])
     #    emit an ambiguity warning (Sol P2-3)
@@ -3074,7 +3102,7 @@ def test_round6_opus_sol_fixes(tmp_path: Path) -> None:
     v4_allnan = v4.astype(np.float32).copy()
     v4_allnan[m_br4 > 0, :] = np.nan
     p_4an, _ = write_phantom_nifti(v4_allnan, a4, m4, tmp_path / "allnan_roi_4d.nii.gz")
-    r_4an = assess_path(p_4an, preset="epi-bold", mask_path=p_br4)
+    r_4an = assess_path(p_4an, profile_path=_strict_profile(tmp_path, "epi-bold"), mask_path=p_br4)
     assert _check(r_4an, "blank_slice")["status"] == "fail"
 
 
@@ -3087,11 +3115,11 @@ def test_round7_sol_fixes(tmp_path: Path) -> None:
     # 1. Monotonic deep void at crop [22:, :, :] on seed-4211: 0.01, 0.001, and 0.0 ALL FAIL while clean PASSES (Sol P2-1)
     v_c, a_c, m_c = generate_phantom(shape=(64, 64, 32), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=4211)
     p_cc22, _ = write_phantom_nifti(v_c[22:, :, :], a_c, m_c, tmp_path / "crop22_clean.nii.gz")
-    assert _check(assess_path(p_cc22, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_cc22, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
     for frac in ("0.01", "0.001", "0.0"):
         v_cv, _, _, _ = apply_injections(v_c.copy(), a_c, m_c, [f"signal-void:{frac}"], seed=4211)
         p_cv22, _ = write_phantom_nifti(v_cv[22:, :, :], a_c, m_c, tmp_path / f"crop22_void_{frac}.nii.gz")
-        assert _check(assess_path(p_cv22, preset="t1w-3d"), "local_signal_void")["status"] == "fail", f"frac={frac}"
+        assert _check(assess_path(p_cv22, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail", f"frac={frac}"
 
     # 2. Regularly spaced affine DICOM blocks with duplicate InstanceNumber [66, 66, 84, 87] emit ambiguity warning (Sol P2-3)
     k_rep, step = 8, 3
@@ -3135,11 +3163,11 @@ def test_round8_opus_sol_fixes(tmp_path: Path) -> None:
     # 1. Monotonic deep void at deeper crop [24:, :, :] on seed-4211: 0.01, 0.005, 0.001, 0.0 ALL FAIL (Sol P2-1)
     v_c, a_c, m_c = generate_phantom(shape=(64, 64, 32), voxel_sizes_mm=(2.0, 2.0, 2.0), seed=4211)
     p_cc24, _ = write_phantom_nifti(v_c[24:, :, :], a_c, m_c, tmp_path / "crop24_clean.nii.gz")
-    assert _check(assess_path(p_cc24, preset="t1w-3d"), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_cc24, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "pass"
     for frac in ("0.01", "0.005", "0.001", "0.0"):
         v_cv, _, _, _ = apply_injections(v_c.copy(), a_c, m_c, [f"signal-void:{frac}"], seed=4211)
         p_cv24, _ = write_phantom_nifti(v_cv[24:, :, :], a_c, m_c, tmp_path / f"crop24_void_{frac}.nii.gz")
-        assert _check(assess_path(p_cv24, preset="t1w-3d"), "local_signal_void")["status"] == "fail", f"frac={frac}"
+        assert _check(assess_path(p_cv24, profile_path=_strict_profile(tmp_path, "t1w-3d")), "local_signal_void")["status"] == "fail", f"frac={frac}"
 
     # 2. Duplicate InstanceNumber in BOTH complete slice-major AND incomplete volume-major DICOM stacks
     #    emits an ambiguity warning (Sol P2-2)
@@ -3213,18 +3241,18 @@ def test_round9_sol_opus_fixes(tmp_path: Path) -> None:
     # Case A: solid mask vs mask with 14 mm radius hole carved out of bright tissue -> BOTH PASS
     p_msolid = tmp_path / "mask_solid.nii.gz"
     nib.save(nib.Nifti1Image(fg_bin, a3), str(p_msolid))
-    assert _check(assess_path(p_v3, preset="t1w-3d", mask_path=p_msolid), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_v3, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_msolid), "local_signal_void")["status"] == "pass"
     m_hole = fg_bin.copy()
     m_hole[hole_sphere] = 0
     p_mhole = tmp_path / "mask_with_14mm_hole.nii.gz"
     nib.save(nib.Nifti1Image(m_hole, a3), str(p_mhole))
-    assert _check(assess_path(p_v3, preset="t1w-3d", mask_path=p_mhole), "local_signal_void")["status"] == "pass"
+    assert _check(assess_path(p_v3, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_mhole), "local_signal_void")["status"] == "pass"
 
     # Case B: solid external mask WITH a real 14 mm radius zero-signal cavity inside the mask -> FAILS
     v3_zero = v3.copy()
     v3_zero[hole_sphere] = 0.0
     p_v3z, _ = write_phantom_nifti(v3_zero, a3, m3, tmp_path / "real_cavity_in_mask.nii.gz")
-    assert _check(assess_path(p_v3z, preset="t1w-3d", mask_path=p_msolid), "local_signal_void")["status"] == "fail"
+    assert _check(assess_path(p_v3z, profile_path=_strict_profile(tmp_path, "t1w-3d"), mask_path=p_msolid), "local_signal_void")["status"] == "fail"
 
     # 2. Deleting ANY single InstanceNumber (all 20 slice x volume positions, including first/last slice
     #    and last volume) from a complete 5-slice x 4-volume volume-major DICOM stack emits an ambiguity

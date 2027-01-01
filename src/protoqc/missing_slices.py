@@ -19,6 +19,16 @@ def _status_for_severity(severity: str, level: str) -> str:
     return "warn"
 
 
+def _capped_findings(findings: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Findings to store, plus ``extra`` fields that keep the full count and slice list when capped."""
+    if len(findings) <= limit:
+        return findings, {}
+    return findings[:limit], {
+        "total_findings": len(findings),
+        "flagged_slices": sorted({int(f["slice"]) for f in findings}),
+    }
+
+
 def _robust_mad_sigma(values: np.ndarray, floor: float = 1e-6) -> tuple[float, float]:
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -80,6 +90,51 @@ def _nrmse_masked(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
     if denom <= 1e-12:
         return np.nan
     return float(np.linalg.norm(xa - xb) / denom)
+
+
+def _abrupt_dropout_indices(fg_frac: np.ndarray, *, max_ratio: float, min_outside: float) -> set[int]:
+    """Indices of interior runs whose foreground collapses and returns within two slices.
+
+    A lost slice has normal anatomy right up to it on both sides. A neck or a crown can be just
+    as thin, but it gets there gradually, so each run is compared with the slices next to it and
+    never with the rest of the volume.
+    """
+    n = int(fg_frac.shape[0])
+    flagged: set[int] = set()
+    for start in range(1, n - 1):
+        before = float(np.max(fg_frac[max(0, start - 2) : start]))
+        if before < min_outside or fg_frac[start] >= max_ratio * before:
+            continue
+        stop = start
+        while stop < n and fg_frac[stop] < max_ratio * before:
+            stop += 1
+        if stop >= n:
+            continue
+        after = float(np.max(fg_frac[stop : stop + 2]))
+        if after < min_outside or fg_frac[stop - 1] >= max_ratio * after:
+            continue
+        limit = max_ratio * min(before, after)
+        flagged.update(k for k in range(start, stop) if fg_frac[k] < limit)
+    return flagged
+
+
+_ERASED_FRINGE_VOX = 15
+
+
+def _erased_region(vol_sl: np.ndarray) -> np.ndarray:
+    """Exact-zero voxels of a slice-last volume that belong to a solid erased block (defacing).
+
+    The block itself must be at least 4 slices deep. Its edge is often torn, with zero patches only
+    one or two slices deep, so zeros within ``_ERASED_FRINGE_VOX`` of it in-plane count as well. A
+    zeroed or half-zeroed slice is a real defect one slice thick: where it touches a cut, only that
+    fringe is hidden and the rest stays in view.
+    """
+    zeros = vol_sl == 0.0
+    core = ndimage.binary_opening(zeros, structure=np.ones((3, 3, 4), dtype=bool))
+    if not np.any(core):
+        return core
+    fringe = ndimage.maximum_filter(core, size=(2 * _ERASED_FRINGE_VOX + 1, 2 * _ERASED_FRINGE_VOX + 1, 1), mode="constant")
+    return zeros & fringe
 
 
 def _orient_slice_last(volume: np.ndarray, slice_axis: int) -> np.ndarray:
@@ -637,13 +692,16 @@ def assess_image_slices(
     for z in range(nz):
         if np.any(mask_sl[:, :, z]):
             corr_mask_sl[:, :, z] = ndimage.binary_dilation(mask_sl[:, :, z], iterations=3)
+    # Where the edge of a defacing cut moves between two slices, tissue is compared with erased
+    # voxels, which is no evidence of a lost slice. Compare only voxels erased in neither slice.
+    kept_sl = ~_erased_region(vol3d)
 
     adj_corr = np.full(max(0, nz - 1), np.nan, dtype=np.float64)
     adj_nrmse = np.full(max(0, nz - 1), np.nan, dtype=np.float64)
     adj_exact_eq = np.zeros(max(0, nz - 1), dtype=bool)
     for z in range(nz - 1):
         u_fg = mask_sl[:, :, z] | mask_sl[:, :, z + 1]
-        u_corr = corr_mask_sl[:, :, z] | corr_mask_sl[:, :, z + 1]
+        u_corr = (corr_mask_sl[:, :, z] | corr_mask_sl[:, :, z + 1]) & kept_sl[:, :, z] & kept_sl[:, :, z + 1]
         a = vol3d[:, :, z]
         b = vol3d[:, :, z + 1]
         adj_corr[z] = _ncc_masked(a, b, u_corr)
@@ -657,9 +715,10 @@ def assess_image_slices(
     skip_corr = np.full(nz, np.nan, dtype=np.float64)
     pred_err = np.full(nz, np.nan, dtype=np.float64)
     for z in range(1, nz - 1):
-        u_skip = corr_mask_sl[:, :, z - 1] | corr_mask_sl[:, :, z + 1]
+        kept_nbrs = kept_sl[:, :, z - 1] & kept_sl[:, :, z + 1]
+        u_skip = (corr_mask_sl[:, :, z - 1] | corr_mask_sl[:, :, z + 1]) & kept_nbrs
         skip_corr[z] = _ncc_masked(vol3d[:, :, z - 1], vol3d[:, :, z + 1], u_skip)
-        u_pred = corr_mask_sl[:, :, z] | u_skip
+        u_pred = (corr_mask_sl[:, :, z] & kept_nbrs | u_skip) & kept_sl[:, :, z]
         if np.any(u_pred):
             pred = 0.5 * (vol3d[:, :, z - 1] + vol3d[:, :, z + 1])
             pred_err[z] = _nrmse_masked(vol3d[:, :, z], pred, u_pred)
@@ -718,8 +777,15 @@ def assess_image_slices(
             active_indices = np.where(blank_fg_frac >= nbr_min)[0]
         span_lo = int(active_indices[0]) if active_indices.size > 0 else 0
         span_hi = int(active_indices[-1]) if active_indices.size > 0 else nz - 1
-        # Wide local baseline foreground fraction handles consecutive dropped interior slices
-        active_med_fg = float(np.median(blank_fg_frac[active_indices])) if active_indices.size > 0 else max_blank_fg_frac
+        evaluated_z = [z for z in range(span_lo, span_hi + 1) if has_mask_z[z] or not use_ext_mask]
+        dropout_slices = {
+            evaluated_z[k]
+            for k in _abrupt_dropout_indices(
+                blank_fg_frac[evaluated_z],
+                max_ratio=float(cfg_blank["min_fg_frac_rel"]),
+                min_outside=0.2 * nbr_min,
+            )
+        }
 
         all_blank_3d = global_std <= 1e-12 or active_indices.size == 0
         if data_sl.ndim == 3:
@@ -747,20 +813,8 @@ def assess_image_slices(
                             if small_ext_roi
                             else f"constant_or_zero_slice(std={slice_std[z]:.4g})"
                         )
-                    elif span_lo < z < span_hi:
-                        # Compare against immediate neighbours OR wider active median (catches consecutive dropouts),
-                        # and require tissue recovery on BOTH sides so a monotonically tapering scalp crown or
-                        # neck edge is never misclassified as an interior dropout.
-                        local_nbr = max(
-                            0.5 * (blank_fg_frac[z - 1] + blank_fg_frac[z + 1]),
-                            0.5 * active_med_fg,
-                        )
-                        if blank_fg_frac[z] < float(cfg_blank["min_fg_frac_rel"]) * max(local_nbr, 1e-6):
-                            left_max = float(np.max(blank_fg_frac[span_lo:z]))
-                            right_max = float(np.max(blank_fg_frac[z + 1 : span_hi + 1]))
-                            rec_floor = max(2.5 * blank_fg_frac[z], nbr_min)
-                            if left_max >= rec_floor and right_max >= rec_floor:
-                                reasons.append(f"foreground_dropout(fg_frac={blank_fg_frac[z]:.4f})")
+                    elif z in dropout_slices:
+                        reasons.append(f"foreground_dropout(fg_frac={blank_fg_frac[z]:.4f})")
                 if reasons:
                     blank_flags.append({"slice": z, "reasons": reasons})
         else:
@@ -792,29 +846,17 @@ def assess_image_slices(
                                 reasons.append(f"constant_or_zero_slice(std={sl_std:.4g})")
                     if reasons:
                         blank_flags.append({"volume": t, "slice": z, "reasons": reasons})
-            # Check severe foreground dropout on the 3D reference volume (with the same both-sided
-            # recovery guard as 3D so tapering crowns/necks never false-fail in 4D either).
-            for z in range(span_lo + 1, span_hi):
-                if use_ext_mask and not has_mask_z[z]:
-                    continue
-                local_nbr = max(
-                    0.5 * (blank_fg_frac[z - 1] + blank_fg_frac[z + 1]),
-                    0.5 * active_med_fg,
-                )
-                if blank_fg_frac[z] < float(cfg_blank["min_fg_frac_rel"]) * max(local_nbr, 1e-6):
-                    left_max = float(np.max(blank_fg_frac[span_lo:z]))
-                    right_max = float(np.max(blank_fg_frac[z + 1 : span_hi + 1]))
-                    rec_floor = max(2.5 * blank_fg_frac[z], nbr_min)
-                    if left_max >= rec_floor and right_max >= rec_floor:
-                        blank_flags.append(
-                            {
-                                "reference_volume": ref_vol_desc,
-                                "slice": z,
-                                "reasons": [f"foreground_dropout(fg_frac={blank_fg_frac[z]:.4f})"],
-                            }
-                        )
+            blank_flags.extend(
+                {
+                    "reference_volume": ref_vol_desc,
+                    "slice": z,
+                    "reasons": [f"foreground_dropout(fg_frac={blank_fg_frac[z]:.4f})"],
+                }
+                for z in sorted(dropout_slices)
+            )
 
         status = "pass" if not blank_flags else _status_for_severity(cfg_blank["severity"], "fail")
+        listed, cap_info = _capped_findings(blank_flags, 50)
         checks_out.append(
             {
                 "id": "blank_slice",
@@ -826,8 +868,8 @@ def assess_image_slices(
                     else f"Detected {len(blank_flags)} blank/corrupted/non-finite slice event(s)."
                 ),
                 "value": len(blank_flags),
-                "extra": {"evaluated_volumes": n_vols},
-                "findings": blank_flags[:50],
+                "extra": {"evaluated_volumes": n_vols, **cap_info},
+                "findings": listed,
             }
         )
     else:

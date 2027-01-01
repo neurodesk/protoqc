@@ -250,7 +250,8 @@ def _reference_volume_note(report: QCReport) -> str:
     elif match := re.match(r"median_b(\d+)_n(\d+)", desc):
         shown = f"the voxelwise median of {match[2]} volumes with b = {match[1]}"
     else:
-        shown = f"the voxelwise median of {re.match(r'median_all_n(\d+)', desc)[1]} volumes"
+        match = re.match(r"median_all_n(\d+)", desc)
+        shown = f"the voxelwise median of {match[1]} volumes"
     return (
         f"<p>4D input with {report.series.data.shape[3]} volumes. The mosaic shows {shown} "
         f"(reference volume <code>{html.escape(desc)}</code>), not every volume.</p>"

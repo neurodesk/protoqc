@@ -608,6 +608,26 @@ def validate_baseline_dict(data: Any, *, min_reference_scans: int = 2) -> dict[s
     return data
 
 
+def _withhold_unsupported_checks(
+    series: LoadedSeries, profile: dict[str, Any], checks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Mark checks UNAVAILABLE when the input cannot support their result."""
+    unreadable = series.unreadable_files
+    if not unreadable:
+        return checks
+    out: list[dict[str, Any]] = []
+    for chk in checks:
+        if chk["id"] == "missing_slice_header" and chk["status"] != "fail":
+            chk = {
+                **chk,
+                "status": "unavailable",
+                "message": f"Series completeness is unknown: {len(unreadable)} DICOM file(s) could not be read.",
+                "findings": chk["findings"] + [{"kind": "unreadable_files", "files": unreadable}],
+            }
+        out.append(chk)
+    return out
+
+
 def assess(
     series: LoadedSeries,
     profile: dict[str, Any],
@@ -671,7 +691,9 @@ def assess(
     for idx, row in enumerate(slice_rows):
         row["pe_ghost_diff"] = ghost_sl[idx] if idx < len(ghost_sl) else None
 
-    all_checks = [acq_check, header_check] + slice_checks + local_checks
+    all_checks = _withhold_unsupported_checks(
+        series, profile, [acq_check, header_check] + slice_checks + local_checks
+    )
 
     n_fail = sum(1 for c in all_checks if c["status"] == "fail")
     n_warn = sum(1 for c in all_checks if c["status"] == "warn")

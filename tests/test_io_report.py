@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from protoqc.engine import assess_path
+from protoqc.engine import assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
-from protoqc.phantom import generate_phantom, write_phantom_nifti
+from protoqc.phantom import generate_phantom, write_phantom_dicom, write_phantom_nifti
 
 DWI_BVALS = [0.0, 0.0, 1000.0, 1000.0, 1000.0, 1000.0]
 
@@ -82,3 +82,56 @@ def test_functional_run_without_bvalues_does_not_warn(tmp_path: Path) -> None:
     nii = _bids_dwi(tmp_path, suffix="bold")
 
     assert not _no_bval_warning(assess_path(nii, preset="epi-bold"))
+
+
+def _dicom_series(tmp_path: Path) -> Path:
+    vol, _, meta = generate_phantom(shape=(64, 64, 32), seed=11)
+    return write_phantom_dicom(vol, (1.5, 1.5, 1.5), meta, tmp_path / "dcm", seed=11)
+
+
+# 64 bytes: not even a preamble. 400: parses, but has no image tags. 800: has Rows, no PixelData.
+@pytest.mark.parametrize("keep_bytes", [0, 64, 400, 800])
+@pytest.mark.parametrize("extension", [".dcm", ""])
+def test_truncated_dicom_file_makes_the_verdict_unavailable(
+    tmp_path: Path, keep_bytes: int, extension: str
+) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        path.rename(path.with_suffix(extension))
+    last = series_dir / f"slice_0032{extension}"
+    last.write_bytes(last.read_bytes()[:keep_bytes])
+
+    report = assess_path(series_dir)
+
+    assert report.payload["verdict"] == "UNAVAILABLE"
+    assert any("1 file(s)" in w and last.name in w for w in report.payload["input"]["warnings"])
+    assert _check(report, "missing_slice_header")["status"] == "unavailable"
+    assert exit_code_for_report(report, strict_evidence=True) == 2
+
+
+def test_unreadable_files_are_reported_even_with_the_header_check_disabled(tmp_path: Path) -> None:
+    series_dir = _dicom_series(tmp_path)
+    (series_dir / "slice_0032.dcm").write_bytes(b"\0" * 64)
+    prof = tmp_path / "study.yaml"
+    prof.write_text(
+        yaml.safe_dump(
+            {"profile_version": 1, "name": "study", "checks": {"missing_slice_header": {"enabled": False}}}
+        )
+    )
+
+    assert assess_path(series_dir, profile_path=prof).payload["verdict"] == "UNAVAILABLE"
+
+
+def test_non_dicom_clutter_in_a_series_directory_is_ignored(tmp_path: Path) -> None:
+    series_dir = _dicom_series(tmp_path)
+    (series_dir / "README").write_text("exported by the scanner\n")
+    (series_dir / "notes.txt").write_text("ok\n")
+
+    report = assess_path(series_dir)
+
+    assert report.payload["verdict"] == "PASS"
+    assert report.payload["input"]["warnings"] == []
+
+
+def _check(report, check_id: str) -> dict:
+    return next(c for c in report.payload["checks"] if c["id"] == check_id)

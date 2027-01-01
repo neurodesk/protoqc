@@ -29,6 +29,8 @@ UNCOMPRESSED_TRANSFER_SYNTAXES = {
 }
 
 ENHANCED_MR_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.4.1"
+MR_IMAGE_SOP_CLASS_UIDS = frozenset({"1.2.840.10008.5.1.4.1.1.4", ENHANCED_MR_SOP_CLASS_UID})
+DICOM_FILE_SUFFIXES = frozenset({".dcm", ".dicom", ".ima"})
 
 
 class InputLoadError(RuntimeError):
@@ -89,6 +91,8 @@ class LoadedSeries:
     spatial_affine_scale_mismatch: bool = False
     non_magnitude_component: str | None = None
     sidecar_sources: list[str] = field(default_factory=list)
+    # Files that belong to the input but could not be read, so the series may be incomplete.
+    unreadable_files: list[str] = field(default_factory=list)
 
 
 def get_reference_volume_3d(series: LoadedSeries) -> tuple[np.ndarray, str]:
@@ -1053,22 +1057,48 @@ def _parse_iop(
     )
 
 
-def _collect_dicom_files(input_path: Path) -> list[Path]:
+def _looks_like_dicom(path: Path) -> bool:
+    """True when a file that pydicom cannot parse was still meant to be DICOM."""
+    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as f:
+            head = f.read(133)
+    except OSError:
+        return False
+    if head[128:132] == b"DICM":
+        return True
+    # Cut off inside the 128-byte preamble, which is conventionally all zeros.
+    return len(head) <= 132 and not any(head)
+
+
+def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
+    """For a parsed dataset lacking image tags: True unless it is a genuine non-image object."""
+    sop_class = getattr(ds, "SOPClassUID", None) or getattr(
+        getattr(ds, "file_meta", None), "MediaStorageSOPClassUID", None
+    )
+    return sop_class is None or str(sop_class) in MR_IMAGE_SOP_CLASS_UIDS
+
+
+def _collect_dicom_files(input_path: Path) -> tuple[list[Path], list[Path]]:
+    """Return (parseable DICOM files, files that look like DICOM but cannot be parsed)."""
     if input_path.is_file():
-        return [input_path]
+        return [input_path], []
     if not input_path.is_dir():
         raise InputLoadError(f"Input path not found: {input_path}")
     candidates = sorted(p for p in input_path.rglob("*") if p.is_file() and not p.name.startswith("."))
     dicom_files: list[Path] = []
+    unreadable: list[Path] = []
     for cand in candidates:
         try:
             pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)
             dicom_files.append(cand)
         except Exception:
-            continue
+            if _looks_like_dicom(cand):
+                unreadable.append(cand)
     if not dicom_files:
         raise InputLoadError(f"No readable DICOM files found in {input_path}")
-    return dicom_files
+    return dicom_files, unreadable
 
 
 def _parse_pe_direction_dicom(val: Any) -> int | None:
@@ -1093,7 +1123,8 @@ def load_dicom(
     """Load classic single-frame or Enhanced MR DICOM series preserving raw geometry."""
     if echo_index is not None and (isinstance(echo_index, bool) or not isinstance(echo_index, int) or echo_index < 1):
         raise InputLoadError(f"--echo must be a positive 1-based integer, got {echo_index!r}")
-    files = _collect_dicom_files(path)
+    files, unreadable = _collect_dicom_files(path)
+    incomplete: list[tuple[str | None, Path]] = []  # (SeriesInstanceUID if known, file)
 
     # Pass 1: headers only (avoid decoding PixelData for unselected series)
     series_paths: dict[str, list[Path]] = {}
@@ -1103,6 +1134,8 @@ def load_dicom(
         except Exception as exc:
             raise InputLoadError(f"Failed to read DICOM header {fpath}: {exc}") from exc
         if getattr(hdr, "Rows", None) is None or getattr(hdr, "Columns", None) is None:
+            if _is_incomplete_mr_image(hdr):
+                incomplete.append((getattr(hdr, "SeriesInstanceUID", None), fpath))
             continue
         suid = str(getattr(hdr, "SeriesInstanceUID", "UNKNOWN"))
         series_paths.setdefault(suid, []).append(fpath)
@@ -1142,6 +1175,8 @@ def load_dicom(
         except Exception as exc:
             raise InputLoadError(f"Failed to read DICOM file {fpath}: {exc}") from exc
         if "PixelData" not in ds:
+            if _is_incomplete_mr_image(ds):
+                incomplete.append((selected_uid, fpath))
             continue
         if _is_mosaic_dicom(ds):
             raise InputLoadError(
@@ -2357,6 +2392,17 @@ def load_dicom(
         affine[1, 1] = col_sp
         affine[2, 2] = slice_spacing
 
+    # A file cut off before its SeriesInstanceUID cannot be attributed, so it counts against the
+    # selected series.
+    unreadable += [p for uid, p in incomplete if uid is None or str(uid) == selected_uid]
+    unreadable_names = sorted(p.name for p in unreadable)
+    if unreadable_names:
+        shown = ", ".join(unreadable_names[:3]) + (", ..." if len(unreadable_names) > 3 else "")
+        warnings_list.append(
+            f"{len(unreadable_names)} file(s) in the DICOM input look like DICOM but could not be read "
+            f"({shown}); the series may be incomplete."
+        )
+
     # Extract DICOM protocol metadata strictly from the SELECTED frame/file (after component
     # separation and --echo selection) so discarded PHASE or unselected-echo frames never leak
     # InPlanePhaseEncodingDirection, EchoTimeMs, or other acquisition tags into QC/conformance.
@@ -2526,6 +2572,7 @@ def load_dicom(
         warnings=warnings_list,
         image_sha256=image_sha,
         non_magnitude_component=non_magnitude_component,
+        unreadable_files=unreadable_names,
     )
 
 

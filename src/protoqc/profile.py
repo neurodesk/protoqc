@@ -821,14 +821,14 @@ def init_profile_from_series(
     to emit the full expanded preset dictionary.
 
     When the input's slice axis could not be inferred from header/sidecar or explicit
-    override (`SliceAxisSource == "default"`), `geometry.slice_axis` and slice-axis-dependent
+    override (`SliceAxisSource` is `"default"` or `"inferred_geometry"`), `geometry.slice_axis` and slice-axis-dependent
     constraints (`num_slices`, `slice_thickness_mm`, `slice_spacing_mm`, `coverage_mm`) are
     omitted rather than silently locking a guessed axis into a hard rule.
     """
     base = get_preset(preset)
     prof_name = name or series.metadata.get("SeriesDescription") or "custom-protocol"
     prof_desc = f"Protocol profile drafted from {series.source_label}."
-    slice_axis_known = series.metadata.get("SliceAxisSource") != "default"
+    slice_axis_known = series.metadata.get("SliceAxisSource") not in ("default", "inferred_geometry")
 
     geom_overrides: dict[str, Any] = {}
     if slice_axis_known:

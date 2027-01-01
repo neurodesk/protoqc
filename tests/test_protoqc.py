@@ -3760,3 +3760,25 @@ def test_cli_summary_show_mosaic_and_default_out(
         bad_rep.write_text(json.dumps(bad_payload), encoding="utf-8")
         assert cli_main(["show", str(bad_rep)]) == 3
         assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "shape,voxel,expected_axis,expected_source",
+    [
+        ((36, 64, 64), (2.0, 2.0, 2.0), 0, "inferred_geometry"),
+        ((64, 64, 36), (2.0, 2.0, 2.0), 2, "inferred_geometry"),
+        ((48, 48, 48), (2.0, 2.0, 4.0), 2, "inferred_geometry"),
+        ((48, 48, 48), (2.0, 2.0, 2.0), 2, "default"),
+        ((36, 64, 64), (2.0, 2.0, 4.0), 2, "default"),
+    ],
+)
+def test_undeclared_slice_axis_is_inferred_from_geometry(
+    tmp_path: Path, shape, voxel, expected_axis: int, expected_source: str
+) -> None:
+    data = np.random.default_rng(0).random(shape).astype(np.float32)
+    path = tmp_path / "scan.nii.gz"
+    nib.save(nib.Nifti1Image(data, np.diag([*voxel, 1.0])), path)
+    series = load_series(path)
+    assert series.slice_axis == expected_axis
+    assert series.metadata["SliceAxisSource"] == expected_source
+    assert any("Set geometry.slice_axis" in w for w in series.warnings)

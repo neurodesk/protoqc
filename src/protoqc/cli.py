@@ -207,7 +207,7 @@ def _cmd_init_profile(args: argparse.Namespace) -> int:
     except (ProfileValidationError, InputLoadError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
-    if series.metadata.get("SliceAxisSource") == "default":
+    if series.metadata.get("SliceAxisSource") in ("default", "inferred_geometry"):
         print(
             "warning: slice axis could not be inferred from NIfTI header or BIDS sidecar; "
             "omitted geometry.slice_axis and acquisition.num_slices from the draft. "

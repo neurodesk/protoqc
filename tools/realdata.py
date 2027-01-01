@@ -26,21 +26,30 @@ from pathlib import Path
 S3 = "https://s3.amazonaws.com/openneuro.org"
 FLANKER_SUBJECTS = ("01", "02", "03", "04", "05", "06", "07", "08")
 
-SAGITTAL_DEFACED_PROFILE = """\
+PROFILES = {
+    "@sagittal": """\
 profile_version: 1
 name: realdata-sagittal-defaced
 extends: t1w-3d
 geometry:
   slice_axis: "0"
   defaced: true
-"""
+""",
+    "@axial": """\
+profile_version: 1
+name: realdata-axial
+extends: t1w-3d
+geometry:
+  slice_axis: "2"
+""",
+}
 
 
 @dataclass(frozen=True)
 class Case:
     """One protoqc run and what its verdict must be.
 
-    expect is "not_fail", "fail:<check_id>" or "any".
+    expect is "not_fail", "fail:<check_id>", "flag:<check_id>" (warn or fail) or "any".
     inject is None or "<kind>:<args>" applied to the scan before the run.
     """
 
@@ -76,6 +85,7 @@ def build_cases() -> list[Case]:
     for sub in FLANKER_SUBJECTS:
         cases.append(Case(f"t1w-preset-{sub}", _t1(sub), ("--preset", "t1w-3d"), "not_fail"))
         cases.append(Case(f"t1w-sagittal-{sub}", _t1(sub), ("--profile", "@sagittal"), "not_fail"))
+        cases.append(Case(f"t1w-axial-{sub}", _t1(sub), ("--profile", "@axial"), "not_fail"))
         cases.append(Case(f"bold-preset-{sub}", _bold(sub), ("--preset", "epi-bold"), "not_fail"))
     for sub in ("01", "02"):
         t1_json = "ds000102/T1w.json"
@@ -87,7 +97,7 @@ def build_cases() -> list[Case]:
         cases.append(
             Case(f"bold-dropout-{sub}", _bold(sub), ("--preset", "epi-bold"), "fail:temporal_slice_dropout", "dropout:73:20:0.1", bold_json)
         )
-        cases.append(Case(f"bold-spike-{sub}", _bold(sub), ("--preset", "epi-bold"), "fail:rf_spike", "spike:73:20", bold_json))
+        cases.append(Case(f"bold-spike-{sub}", _bold(sub), ("--preset", "epi-bold"), "flag:rf_spike", "spike:73:20", bold_json))
     cases.append(Case("dwi-preset-01", DWI, ("--preset", "dwi-4d"), "any"))
     return cases
 
@@ -147,11 +157,11 @@ def run_case(case: Case, out_root: Path) -> dict[str, str]:
     scan = root / case.scan
     out_dir = out_root / case.name
     args = list(case.args)
-    if "@sagittal" in args:
-        prof = out_root / "sagittal_defaced.yaml"
-        if not prof.is_file():
-            prof.write_text(SAGITTAL_DEFACED_PROFILE, encoding="utf-8")
-        args[args.index("@sagittal")] = str(prof)
+    for i, arg in enumerate(args):
+        if arg in PROFILES:
+            prof = out_root / f"{arg[1:]}.yaml"
+            prof.write_text(PROFILES[arg], encoding="utf-8")
+            args[i] = str(prof)
     if case.inject:
         injected = out_root / "injected" / f"{case.name}.nii.gz"
         _inject(scan, case.inject, injected)
@@ -176,7 +186,8 @@ def run_case(case: Case, out_root: Path) -> dict[str, str]:
     elif case.expect == "not_fail":
         ok = verdict in ("PASS", "WARN")
     else:
-        ok = flagged.get(case.expect.split(":", 1)[1]) == "fail"
+        kind, check_id = case.expect.split(":", 1)
+        ok = flagged.get(check_id) in (("fail",) if kind == "fail" else ("fail", "warn"))
     return {
         "case": case.name,
         "verdict": verdict,

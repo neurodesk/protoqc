@@ -499,6 +499,37 @@ def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> Path | 
     return c if c.is_file() else None
 
 
+def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | None:
+    """Index of the value that differs when the other two are equal, else None."""
+    a, b, c = values
+
+    def same(x: float, y: float) -> bool:
+        return abs(x - y) <= rel_tol * max(abs(x), abs(y), 1e-12)
+
+    if same(a, b) and not same(a, c):
+        return 2
+    if same(a, c) and not same(a, b):
+        return 1
+    if same(b, c) and not same(a, b):
+        return 0
+    return None
+
+
+def _infer_slice_axis_from_geometry(
+    shape3: tuple[int, int, int], zooms3: tuple[float, float, float]
+) -> int | None:
+    """Guess the slice axis as the axis whose matrix size or voxel size differs from the other two.
+
+    In-plane matrices and voxels are usually square, so the odd axis is the slice or partition
+    axis. Returns None when neither gives a hint or when the two hints disagree.
+    """
+    by_shape = _odd_one_out((float(shape3[0]), float(shape3[1]), float(shape3[2])), 0.0)
+    by_zoom = _odd_one_out(zooms3, 1e-3)
+    if by_shape is not None and by_zoom is not None and by_shape != by_zoom:
+        return None
+    return by_shape if by_shape is not None else by_zoom
+
+
 def _nifti_spatial_unit_scale_mm(img: Any) -> float:
     """Return multiplier converting NIfTI header spatial units to millimetres."""
     try:
@@ -683,7 +714,7 @@ def load_nifti(
                         elif pe_dcm_dir.startswith("COL") and float(c_dots[c_cand]) >= 0.90:
                             dcm_pe_axis = c_cand
 
-    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > axis 2
+    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > geometry inference > axis 2
     freq_dim, phase_dim, slice_dim = img.header.get_dim_info()
     acq_type = str(metadata.get("MRAcquisitionType") or "").strip().upper()
     slice_axis = _parse_axis_spec(slice_axis_spec)
@@ -704,11 +735,24 @@ def load_nifti(
         slice_axis = int(slice_dim)
         slice_axis_source = "nifti_dim_info"
     if slice_axis is None:
-        slice_axis = 2
-        slice_axis_source = "default"
-        warnings_list.append(
-            "NIfTI slice_axis not declared in dim_info, BIDS sidecar, or profile; defaulting to axis 2."
-        )
+        shape3 = tuple(int(n) for n in img.shape[:3])
+        zooms3 = tuple(float(z) for z in img.header.get_zooms()[:3])
+        undeclared = "NIfTI slice_axis not declared in dim_info, BIDS sidecar, or profile; "
+        confirm = "Set geometry.slice_axis in the profile to confirm."
+        slice_axis = _infer_slice_axis_from_geometry(shape3, zooms3)
+        if slice_axis is not None:
+            slice_axis_source = "inferred_geometry"
+            warnings_list.append(
+                f"{undeclared}inferred axis {slice_axis} from matrix {list(shape3)} "
+                f"and voxel size {[round(z, 4) for z in zooms3]} mm. {confirm}"
+            )
+        else:
+            slice_axis = 2
+            slice_axis_source = "default"
+            warnings_list.append(
+                f"{undeclared}matrix {list(shape3)} and voxel size {[round(z, 4) for z in zooms3]} mm "
+                f"give no hint, defaulting to axis 2. Slice-integrity checks miss defects along other axes. {confirm}"
+            )
 
     # Resolve PE axis: profile > BIDS PhaseEncodingDirection > DICOM IOP+InPlanePE > NIfTI dim_info
     pe_detected = _parse_bids_axis(metadata.get("PhaseEncodingDirection"))

@@ -206,21 +206,24 @@ def _is_signed_non_magnitude_volume(vol3d: np.ndarray) -> bool:
     return vmin < -0.10 * vmax
 
 
-def select_reference_volume_3d(
+@dataclass(frozen=True)
+class ReferenceVolumes:
+    """Which volumes of a series the 3D reference volume is made from."""
+
+    indices: tuple[int, ...]  # one volume taken as is, or several combined by voxelwise median
+    bval: float | None  # the b-value shell they were chosen from
+    label: str
+
+
+def choose_reference_volumes(
     data: np.ndarray,
     bvals: list[float] | None = None,
     echo_times_ms: list[float] | None = None,
     echo_group_ids: list[int | float] | None = None,
-) -> tuple[np.ndarray, str]:
-    """Select a deterministic 3D structural reference volume from 3D or 4D data.
-
-    For 4D DWI with matching b-values, takes the temporal median across the lowest
-    b-value shell (e.g. b=0). For multi-echo 4D inputs (by EchoTime or EchoNumbers),
-    restricts to the earliest echo so distinct T2* contrasts are not averaged together.
-    Also avoids averaging non-negative magnitude volumes with signed phase/B0 volumes.
-    """
+) -> ReferenceVolumes:
+    """Choose the volumes for the 3D reference; see ``select_reference_volume_3d``."""
     if data.ndim == 3:
-        return data, "vol_0"
+        return ReferenceVolumes((0,), None, "vol_0")
     n_vols = data.shape[3]
     cand_idxs = list(range(n_vols))
     suffix = ""
@@ -243,32 +246,45 @@ def select_reference_volume_3d(
                 suffix = f"_echo{e0}"
     if bvals is not None and len(bvals) == n_vols:
         min_b = min(bvals[i] for i in cand_idxs)
-        low_b_idx = [t for t in cand_idxs if abs(bvals[t] - min_b) <= 50.0]
+        low_b_idx = tuple(t for t in cand_idxs if abs(bvals[t] - min_b) <= 50.0)
+        b_text = int(round(min_b))
         if len(low_b_idx) == 1:
-            t0 = low_b_idx[0]
-            return data[:, :, :, t0], f"vol_{t0}_b{int(round(min_b))}{suffix}"
-        if len(low_b_idx) > 1:
-            sub = data[:, :, :, low_b_idx]
-            any_fin = np.any(np.isfinite(sub), axis=3)
-            med = np.zeros(sub.shape[:3], dtype=np.float64)
-            if np.any(any_fin):
-                with np.errstate(all="ignore"):
-                    med[any_fin] = np.nanmedian(sub[any_fin], axis=1)
-            return np.where(np.isfinite(med), med, 0.0), f"median_b{int(round(min_b))}_n{len(low_b_idx)}{suffix}"
+            return ReferenceVolumes(low_b_idx, min_b, f"vol_{low_b_idx[0]}_b{b_text}{suffix}")
+        return ReferenceVolumes(low_b_idx, min_b, f"median_b{b_text}_n{len(low_b_idx)}{suffix}")
     mag_idxs = [i for i in cand_idxs if not _is_signed_non_magnitude_volume(data[:, :, :, i])]
     if 0 < len(mag_idxs) < len(cand_idxs):
         cand_idxs = mag_idxs
         suffix += "_magnitude"
     if len(cand_idxs) == 1:
-        t0 = cand_idxs[0]
-        return data[:, :, :, t0], f"vol_{t0}{suffix}"
-    sub_all = data[:, :, :, cand_idxs]
-    any_fin_all = np.any(np.isfinite(sub_all), axis=3)
-    med = np.zeros(sub_all.shape[:3], dtype=np.float64)
-    if np.any(any_fin_all):
+        return ReferenceVolumes((cand_idxs[0],), None, f"vol_{cand_idxs[0]}{suffix}")
+    return ReferenceVolumes(tuple(cand_idxs), None, f"median_all_n{len(cand_idxs)}{suffix}")
+
+
+def select_reference_volume_3d(
+    data: np.ndarray,
+    bvals: list[float] | None = None,
+    echo_times_ms: list[float] | None = None,
+    echo_group_ids: list[int | float] | None = None,
+) -> tuple[np.ndarray, str]:
+    """Select a deterministic 3D structural reference volume from 3D or 4D data.
+
+    For 4D DWI with matching b-values, takes the temporal median across the lowest
+    b-value shell (e.g. b=0). For multi-echo 4D inputs (by EchoTime or EchoNumbers),
+    restricts to the earliest echo so distinct T2* contrasts are not averaged together.
+    Also avoids averaging non-negative magnitude volumes with signed phase/B0 volumes.
+    """
+    chosen = choose_reference_volumes(data, bvals, echo_times_ms, echo_group_ids)
+    if data.ndim == 3:
+        return data, chosen.label
+    if len(chosen.indices) == 1:
+        return data[:, :, :, chosen.indices[0]], chosen.label
+    sub = data[:, :, :, list(chosen.indices)]
+    any_fin = np.any(np.isfinite(sub), axis=3)
+    med = np.zeros(sub.shape[:3], dtype=np.float64)
+    if np.any(any_fin):
         with np.errstate(all="ignore"):
-            med[any_fin_all] = np.nanmedian(sub_all[any_fin_all], axis=1)
-    return np.where(np.isfinite(med), med, 0.0), f"median_all_n{len(cand_idxs)}{suffix}"
+            med[any_fin] = np.nanmedian(sub[any_fin], axis=1)
+    return np.where(np.isfinite(med), med, 0.0), chosen.label
 
 
 def _parse_axis_spec(spec: str) -> int | None:
@@ -533,6 +549,12 @@ def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> tuple[P
             f"{[m.name for m in matches]}; using {matches[-1].name}."
         )
     return matches[-1], warnings_out
+
+
+def _reject_negative_bvals(bvals: list[float], where: str) -> None:
+    negative = [b for b in bvals if b < 0]
+    if negative:
+        raise InputLoadError(f"Negative b-value {negative[0]:g} in {where}; b-values must be 0 or larger.")
 
 
 def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | None:
@@ -860,6 +882,7 @@ def load_nifti(
             raise InputLoadError(f"Invalid numeric values in bval file {bval_file}: {exc}") from exc
         if not bvals or not all(math.isfinite(b) for b in bvals):
             raise InputLoadError(f"Non-finite or empty values in bval file {bval_file}")
+        _reject_negative_bvals(bvals, f"bval file {bval_file}")
         if data.ndim == 4 and len(bvals) != data.shape[3]:
             raise InputLoadError(
                 f"bval count ({len(bvals)}) in {bval_file.name} does not match 4th volume dimension ({data.shape[3]})."
@@ -2606,6 +2629,7 @@ def load_dicom(
         g_bvals = [group_bvals.get(gk) for gk in sorted_group_keys]
         if all(b is not None for b in g_bvals):
             bvals_out = [float(b) for b in g_bvals]
+            _reject_negative_bvals(bvals_out, "DICOM DiffusionBValue")
         if all(e is not None for e in g_echoes_sel) and len({round(float(e), 4) for e in g_echoes_sel}) > 1:
             echo_times_out = [float(e) for e in g_echoes_sel]
             echo_group_ids_out = [round(float(e), 4) for e in g_echoes_sel]

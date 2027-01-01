@@ -18,7 +18,7 @@ import nibabel as nib
 import numpy as np
 
 from .engine import QCReport
-from .io_loader import get_reference_volume_3d
+from .io_loader import choose_reference_volumes, get_reference_volume_3d
 from .local_qc import _orient_slice_last
 
 
@@ -265,17 +265,17 @@ def _reference_volume_note(report: QCReport) -> str:
     """Say which volume of a 4D input the mosaic shows."""
     if report.series.data.ndim != 4:
         return ""
-    _, desc = get_reference_volume_3d(report.series)
-    if match := re.match(r"vol_(\d+)", desc):
-        shown = f"volume {match[1]} only"
-    elif match := re.match(r"median_b(\d+)_n(\d+)", desc):
-        shown = f"the voxelwise median of {match[2]} volumes with b = {match[1]}"
+    series = report.series
+    chosen = choose_reference_volumes(series.data, series.bvals, series.echo_times_ms, series.echo_group_ids)
+    if len(chosen.indices) == 1:
+        shown = f"volume {chosen.indices[0]} only"
     else:
-        match = re.match(r"median_all_n(\d+)", desc)
-        shown = f"the voxelwise median of {match[1]} volumes"
+        shown = f"the voxelwise median of {len(chosen.indices)} volumes"
+        if chosen.bval is not None:
+            shown += f" with b = {chosen.bval:.0f}"
     return (
-        f"<p>4D input with {report.series.data.shape[3]} volumes. The mosaic shows {shown} "
-        f"(reference volume <code>{html.escape(desc)}</code>), not every volume.</p>"
+        f"<p>4D input with {series.data.shape[3]} volumes. The mosaic shows {shown} "
+        f"(reference volume <code>{html.escape(chosen.label)}</code>), not every volume.</p>"
     )
 
 

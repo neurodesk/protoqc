@@ -13,6 +13,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import pydicom
 import pytest
 import yaml
 from scipy import ndimage
@@ -20,8 +21,8 @@ from scipy import ndimage
 from protoqc import phantom
 from protoqc.cli import build_parser
 from protoqc.cli import main as cli_main
-from protoqc.engine import METRIC_CATALOG, assess_path, exit_code_for_report
-from protoqc.io_loader import load_series
+from protoqc.engine import METRIC_CATALOG, assess, assess_path, exit_code_for_report
+from protoqc.io_loader import InputLoadError, load_series
 from protoqc.phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
 from protoqc.profile import ProfileValidationError, load_profile
 from protoqc.report import write_outputs
@@ -76,6 +77,32 @@ def test_a_parent_bval_is_ignored_outside_a_bids_dataset(tmp_path: Path) -> None
     _write_bval(tmp_path / "dwi.bval", DWI_BVALS)
 
     assert load_series(nii).bvals is None
+
+
+def test_negative_bvalue_is_an_input_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    nii = _bids_dwi(tmp_path)
+    _write_bval(tmp_path / "dwi.bval", [-1.0, 0.0, 1000.0, 1000.0, 1000.0, 1000.0])
+
+    assert cli_main(["run", str(nii), "--preset", "dwi-4d", "--html", "--out", str(tmp_path / "out")]) == 3
+    err = capsys.readouterr().err
+    assert "Negative b-value -1" in err and "dwi.bval" in err
+    assert "internal error" not in err
+
+
+def test_negative_bvalue_in_enhanced_dicom_is_an_input_error(tmp_path: Path) -> None:
+    vol, _, meta = generate_phantom(shape=(32, 32, 8), n_volumes=2, seed=7)
+    series_dir = write_phantom_dicom(vol, (2.0, 2.0, 2.0), meta, tmp_path / "dcm", enhanced=True, seed=7)
+    path = next(series_dir.glob("*.dcm"))
+    ds = pydicom.dcmread(path)
+    frames = ds.PerFrameFunctionalGroupsSequence
+    for number, frame in enumerate(frames):
+        diffusion = pydicom.Dataset()
+        diffusion.DiffusionBValue = -5.0 if number < len(frames) // 2 else 1000.0
+        frame.MRDiffusionSequence = [diffusion]
+    ds.save_as(path)
+
+    with pytest.raises(InputLoadError, match="Negative b-value -5"):
+        load_series(series_dir)
 
 
 @pytest.mark.parametrize("how", ["preset", "extends", "filename"])
@@ -463,6 +490,23 @@ def test_4d_findings_get_a_thumbnail_of_the_flagged_volume(tmp_path: Path) -> No
     assert not red[margin:-margin, margin:-margin].any()
     assert page == _html_for(report, tmp_path)
     assert 'src="http' not in page
+
+
+@pytest.mark.parametrize(
+    "bvals,text",
+    [
+        (DWI_BVALS, "the voxelwise median of 2 volumes with b = 0"),
+        ([5.0, *DWI_BVALS[2:], 1000.0], "volume 0 only"),
+        ([-1.0, *DWI_BVALS[1:]], "the voxelwise median of 2 volumes with b = -1"),
+        (None, "the voxelwise median of 6 volumes"),
+    ],
+)
+def test_html_names_the_reference_volume(tmp_path: Path, bvals: list[float] | None, text: str) -> None:
+    series = load_series(_bids_dwi(tmp_path))
+    series.bvals = bvals
+    report = assess(series, load_profile(preset="dwi-4d"))
+
+    assert f"The mosaic shows {text} (reference volume" in _visible_text(_html_for(report, tmp_path))
 
 
 def _scan_with_zippers(tmp_path: Path, n_volumes: int, slices: list[int]) -> Path:

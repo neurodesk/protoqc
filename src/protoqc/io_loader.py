@@ -418,58 +418,60 @@ def _resolve_nifti_sidecars(
         return ([same_stem] if same_stem.is_file() else []), bids_root, []
     nifti_entities, nifti_suffix = parsed
 
-    # Build directory chain from BIDS root down to logical_dir (least -> most specific)
-    chain: list[Path] = []
-    cur = logical_dir
-    while True:
-        chain.append(cur)
-        if cur == bids_root:
-            break
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    chain.reverse()
-
     discovered: list[Path] = []
     warnings_out: list[str] = []
-    seen: set[str] = set()
-    for d in chain:
+    for rel_dir, matches in _bids_inherited_files(bids_root, logical_dir, nifti_entities, nifti_suffix, ".json"):
+        if len(matches) > 1:
+            names = [m.name for m in matches]
+            warnings_out.append(
+                f"Ambiguous BIDS sidecars in '{rel_dir}' matching {nifti_path.name}: {names}; "
+                "BIDS allows at most one applicable sidecar per directory level (merging in deterministic order)."
+            )
+        discovered.extend(matches)
+
+    if same_stem.is_file() and same_stem not in discovered:
+        discovered.append(same_stem)
+    return discovered, bids_root, warnings_out
+
+
+def _bids_inherited_files(
+    bids_root: Path, leaf_dir: Path, entities: dict[str, str], suffix: str, extension: str
+) -> list[tuple[str, list[Path]]]:
+    """Files that BIDS inheritance applies to an image, per directory from the root down to `leaf_dir`.
+
+    Each item is (directory relative to the root, matches ordered least to most specific).
+    Directories without a match are left out.
+    """
+    chain: list[Path] = []
+    cur = leaf_dir
+    while True:
+        chain.append(cur)
+        if cur == bids_root or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    levels: list[tuple[str, list[Path]]] = []
+    for d in reversed(chain):
         try:
             entries = sorted(d.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
         level_matches: list[tuple[int, str, Path]] = []
         for cand in entries:
-            if not cand.name.endswith(".json") or cand.name in _BIDS_NON_SIDECAR_JSONS:
+            if not cand.name.endswith(extension) or cand.name in _BIDS_NON_SIDECAR_JSONS:
                 continue
             if not cand.is_file():
                 continue
-            cand_parsed = _parse_bids_stem(cand.name[:-5])
+            cand_parsed = _parse_bids_stem(cand.name[: -len(extension)])
             if cand_parsed is None:
                 continue
             cand_entities, cand_suffix = cand_parsed
-            if cand_suffix != nifti_suffix:
-                continue
-            if all(nifti_entities.get(k) == v for k, v in cand_entities.items()):
+            if cand_suffix == suffix and all(entities.get(k) == v for k, v in cand_entities.items()):
                 level_matches.append((len(cand_entities), cand.name, cand))
-        level_matches.sort(key=lambda item: (item[0], item[1]))
-        if len(level_matches) > 1:
-            rel_dir = d.relative_to(bids_root).as_posix() if d != bids_root else "."
-            names = [m[1] for m in level_matches]
-            warnings_out.append(
-                f"Ambiguous BIDS sidecars in '{rel_dir}' matching {nifti_path.name}: {names}; "
-                "BIDS allows at most one applicable sidecar per directory level (merging in deterministic order)."
-            )
-        for _, _, cand in level_matches:
-            key = str(cand)
-            if key not in seen:
-                seen.add(key)
-                discovered.append(cand)
-
-    if same_stem.is_file() and str(same_stem) not in seen:
-        discovered.append(same_stem)
-    return discovered, bids_root, warnings_out
+        if level_matches:
+            rel_dir = d.relative_to(bids_root).as_posix()
+            levels.append((rel_dir, [cand for _, _, cand in sorted(level_matches)]))
+    return levels
 
 
 def _discover_nifti_sidecars(nifti_path: Path, explicit_sidecar: Path | None) -> list[Path]:
@@ -484,19 +486,39 @@ def _discover_nifti_sidecar(nifti_path: Path, explicit_sidecar: Path | None) -> 
     return sidecars[-1] if sidecars else None
 
 
-def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> Path | None:
+def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> tuple[Path | None, list[str]]:
+    """Find the .bval that applies to an image, plus discovery warnings.
+
+    Inside a BIDS dataset this follows the inheritance principle: the most specific
+    matching file from the image's directory up to the root wins. Outside one, only
+    the same-stem sibling counts.
+    """
     if explicit_bval is not None:
         if not explicit_bval.is_file():
             raise InputLoadError(f"bval file not found: {explicit_bval}")
-        return explicit_bval
-    name = nifti_path.name
-    if name.endswith(".nii.gz"):
-        c = nifti_path.with_name(name[:-7] + ".bval")
-    elif name.endswith(".nii"):
-        c = nifti_path.with_suffix(".bval")
-    else:
-        return None
-    return c if c.is_file() else None
+        return explicit_bval, []
+    stem = _nifti_stem(nifti_path.name)
+    if stem is None:
+        return None, []
+    logical_dir = Path(os.path.abspath(str(nifti_path))).parent
+    same_stem = logical_dir / f"{stem}.bval"
+    if same_stem.is_file():
+        return same_stem, []
+    bids_root = _find_bids_root(logical_dir)
+    parsed = _parse_bids_stem(stem)
+    if bids_root is None or parsed is None:
+        return None, []
+    levels = _bids_inherited_files(bids_root, logical_dir, parsed[0], parsed[1], ".bval")
+    if not levels:
+        return None, []
+    rel_dir, matches = levels[-1]
+    warnings_out: list[str] = []
+    if len(matches) > 1:
+        warnings_out.append(
+            f"Ambiguous BIDS .bval files in '{rel_dir}' matching {nifti_path.name}: "
+            f"{[m.name for m in matches]}; using {matches[-1].name}."
+        )
+    return matches[-1], warnings_out
 
 
 def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | None:
@@ -782,7 +804,8 @@ def load_nifti(
     metadata["SliceAxisSource"] = slice_axis_source
     metadata["PhaseEncodeAxisSource"] = pe_axis_source or "unknown"
 
-    bval_file = _discover_bval_path(path, bval_path)
+    bval_file, bval_warnings = _discover_bval_path(path, bval_path)
+    warnings_list.extend(bval_warnings)
     bvals: list[float] | None = None
     if bval_file is not None:
         tokens = bval_file.read_text(encoding="utf-8").split()

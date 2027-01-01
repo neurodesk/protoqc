@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 PROFILE_VERSION = 1
+DEFAULT_PRESET = "generic-3d"
 
 VALID_SLICE_AXES = ("auto", "0", "1", "2", "i", "j", "k")
 VALID_PE_AXES = ("auto", "row", "col", "column", "0", "1", "2", "i", "j", "k")
@@ -774,11 +775,28 @@ def load_profile(profile_path: str | Path | None = None, preset: str | None = No
     if profile_path is not None and preset is not None:
         raise ProfileValidationError("Specify either profile_path or preset, not both")
     if profile_path is None:
-        return get_preset(preset or "generic-3d")
+        return get_preset(preset or DEFAULT_PRESET)
     path = Path(profile_path).resolve()
     raw = _load_raw_mapping(path)
     resolved = _resolve_extends(raw, path.parent, {str(path)})
     return validate_profile_dict(resolved)
+
+
+def base_preset_name(profile_path: str | Path | None = None, preset: str | None = None) -> str:
+    """Name the built-in preset at the root of a loadable profile's `extends` chain."""
+    if profile_path is None:
+        return preset or DEFAULT_PRESET
+    path = Path(profile_path).resolve()
+    while True:
+        extends = _load_raw_mapping(path).get("extends")
+        if extends is None:
+            return DEFAULT_PRESET
+        if extends.startswith("preset:"):
+            return extends.split(":", 1)[1].strip()
+        if extends in _PRESET_OVERRIDES:
+            return extends
+        parent = Path(extends)
+        path = (parent if parent.is_absolute() else path.parent / parent).resolve()
 
 
 def profile_sha256(profile: dict[str, Any]) -> str:

@@ -15,7 +15,7 @@ import numpy as np
 from .io_loader import InputLoadError, LoadedSeries, get_reference_volume_3d, load_series
 from .local_qc import assess_local_quality, build_masks
 from .missing_slices import assess_header_missing_slices, assess_image_slices
-from .profile import load_profile, profile_sha256
+from .profile import base_preset_name, load_profile, profile_sha256
 
 REPORT_SCHEMA_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
@@ -819,6 +819,16 @@ def assess_path(
         series_uid=series_uid,
         echo_index=echo_index,
     )
+    is_diffusion_run = (
+        base_preset_name(profile_path, preset) == "dwi-4d"
+        or profile["name"] == "dwi-4d"
+        or series.source_label.split(".")[0].split("_")[-1] == "dwi"
+    )
+    if is_diffusion_run and series.bvals is None and series.data.ndim == 4 and series.data.shape[3] > 1:
+        series.warnings.append(
+            f"Diffusion run with {series.data.shape[3]} volumes has no b-values, so all volumes are "
+            "treated as one shell. Pass --bval or put the .bval file next to the image."
+        )
     ext_mask = None
     mask_sha = None
     mpath = mask_path or profile["mask"].get("file")

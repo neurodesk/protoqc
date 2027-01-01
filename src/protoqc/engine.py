@@ -694,6 +694,7 @@ def assess(
     for chk in all_checks:
         if chk["status"] not in ("fail", "warn"):
             continue
+        flagged_slices.update(chk.get("extra", {}).get("flagged_slices", []))
         for f in chk.get("findings", []):
             if isinstance(f, dict):
                 sl_idx = f.get("slice")

@@ -167,10 +167,11 @@ def _base_profile() -> dict[str, Any]:
                 "severity": "warn",
                 "max_end_fg_ratio": 0.25,
             },
-            # Layer 3: Localised quality effects
+            # Layer 3: Localised quality effects. These judge appearance, not protocol or slice
+            # integrity, so presets cap them at WARN; a study profile can set severity: fail.
             "local_noise": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "mode": "auto",
                 "warn_z": 3.3,
                 "fail_z": 4.2,
@@ -180,7 +181,7 @@ def _base_profile() -> dict[str, Any]:
             },
             "local_blur": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "mode": "auto",
                 "warn_z": 2.8,
                 "fail_z": 4.0,
@@ -195,7 +196,7 @@ def _base_profile() -> dict[str, Any]:
             },
             "local_signal_void": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "mode": "auto",
                 "smooth_sigma_mm": 6.0,
                 "void_ratio_warn": 0.40,
@@ -209,7 +210,7 @@ def _base_profile() -> dict[str, Any]:
             },
             "rf_spike": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "dc_exclude_frac": 0.12,
                 "median_kernel": 9,
                 "warn_power_ratio": 25.0,
@@ -219,7 +220,7 @@ def _base_profile() -> dict[str, Any]:
             },
             "zipper_line": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "warn_z": 5.5,
                 "fail_z": 7.5,
                 "min_excess_ratio": 2.2,
@@ -227,7 +228,7 @@ def _base_profile() -> dict[str, Any]:
             },
             "pe_ghosting": {
                 "enabled": True,
-                "severity": "fail",
+                "severity": "warn",
                 "warn_gsr_diff": 0.04,
                 "fail_gsr_diff": 0.08,
                 "ro_strip_count": 4,
@@ -303,7 +304,7 @@ _PRESET_OVERRIDES: dict[str, dict[str, Any]] = {
         "checks": {
             "temporal_slice_dropout": {"enabled": True, "severity": "fail", "min_rel_drop": 0.20},
             "local_blur": {"air_shadow_warn": None, "air_shadow_fail": None},
-            "pe_ghosting": {"enabled": True, "severity": "fail", "warn_gsr_diff": 0.05, "fail_gsr_diff": 0.10},
+            "pe_ghosting": {"enabled": True, "warn_gsr_diff": 0.05, "fail_gsr_diff": 0.10},
             "interleave_modulation": {"enabled": True, "severity": "fail"},
         },
     },
@@ -314,7 +315,7 @@ _PRESET_OVERRIDES: dict[str, dict[str, Any]] = {
         "checks": {
             "temporal_slice_dropout": {"enabled": True, "severity": "fail", "min_rel_drop": 0.20},
             "local_blur": {"air_shadow_warn": None, "air_shadow_fail": None},
-            "pe_ghosting": {"enabled": True, "severity": "fail", "warn_gsr_diff": 0.05, "fail_gsr_diff": 0.10},
+            "pe_ghosting": {"enabled": True, "warn_gsr_diff": 0.05, "fail_gsr_diff": 0.10},
             "interleave_modulation": {"enabled": True, "severity": "fail"},
         },
     },

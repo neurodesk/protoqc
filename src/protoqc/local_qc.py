@@ -12,7 +12,7 @@ from scipy import ndimage
 from scipy.special import ndtri
 
 from .io_loader import LoadedSeries, get_reference_volume_3d
-from .missing_slices import _status_for_severity
+from .missing_slices import _capped_findings, _status_for_severity
 
 
 @dataclass(frozen=True)
@@ -637,6 +637,47 @@ def _use_baseline(mode: str, baseline: dict[str, Any] | None) -> bool:
     if baseline is None:
         return False
     return mode in ("auto", "baseline")
+
+
+@dataclass(frozen=True)
+class NeckLevels:
+    """Median relative field of the body on each axial level in its inferior third (NaN elsewhere)."""
+
+    axis: int  # slice-last axis closest to the patient's inferior-superior direction
+    level_field: np.ndarray
+
+
+def _neck_level_field(
+    rel_field: np.ndarray, body_hull: np.ndarray, affine: np.ndarray, native_axes: Sequence[int]
+) -> NeckLevels | None:
+    si_cosines = np.asarray(affine, dtype=np.float64)[2, [int(ax) for ax in native_axes]]
+    if not np.all(np.isfinite(si_cosines)) or not np.any(si_cosines):
+        return None
+    axis = int(np.argmax(np.abs(si_cosines)))
+    levels = np.flatnonzero(np.any(body_hull, axis=tuple(ax for ax in range(3) if ax != axis)))
+    if levels.size < 3:
+        return None
+    n_neck = int(levels[-1] - levels[0] + 1) // 3
+    first = int(levels[0]) if si_cosines[axis] > 0 else int(levels[-1]) - n_neck + 1
+    level_field = np.full(rel_field.shape[axis], np.nan, dtype=np.float64)
+    for level in range(first, first + n_neck):
+        plane = np.take(rel_field, level, axis=axis)
+        tissue = plane[plane > 0]
+        if tissue.size > 0:
+            level_field[level] = float(np.median(tissue))
+    return NeckLevels(axis=axis, level_field=level_field)
+
+
+def _is_dim_as_neck(neck: NeckLevels, component_levels: np.ndarray, mean_rel_field: float) -> bool:
+    """True when a dark component is no more than twofold darker than the neck around it.
+
+    Signal falls off below a head coil, so neck muscle is dim on every side. A coil dropout is dark
+    next to normal tissue on the same level.
+    """
+    fields = neck.level_field[component_levels.astype(int)]
+    if np.mean(np.isnan(fields)) > 0.5:
+        return False
+    return mean_rel_field >= 0.5 * float(np.nanmedian(fields))
 
 
 _ZIPPER_MIN_AMPLITUDE = 0.04
@@ -1827,6 +1868,8 @@ def assess_local_quality(
         periph_shell_mean_rf = min(float(cfg_void["void_ratio_warn"]) - 0.055, 0.345)
         perm = [inplane[0], inplane[1], series.slice_axis]
 
+        neck_levels = _neck_level_field(rel_field, eval_hull_sl, series.affine, perm)
+
         def _extract_voids(vmask: np.ndarray, level: str) -> list[dict[str, Any]]:
             labeled, n_comp = ndimage.label(vmask)
             if n_comp == 0:
@@ -1873,6 +1916,8 @@ def assess_local_quality(
                 # touching the eroded cut face while preserving severe signal voids
                 # (smooth min < 0.22 or unsmoothed 10th-percentile core < 0.14 * p50).
                 if touches_cut_face and fg_overlap < max(1, int(0.05 * nvox)) and min_rf_c >= 0.22 and raw_p10_c >= 0.14:
+                    continue
+                if neck_levels is not None and _is_dim_as_neck(neck_levels, pts[:, neck_levels.axis], mean_rf_c):
                     continue
                 # Exclude shallow non-foreground outer skull/CSF caps
                 # (fg_overlap < 1.5%, min >= periph_shell_min_rf, mean >= periph_shell_mean_rf)
@@ -2300,6 +2345,7 @@ def assess_local_quality(
             status = _status_for_severity(cfg_spike["severity"], "warn")
         else:
             status = "pass"
+        listed, cap_info = _capped_findings(spike_findings, 50)
         checks_out.append(
             {
                 "id": "rf_spike",
@@ -2312,8 +2358,8 @@ def assess_local_quality(
                 ),
                 "value": round(max((f["power_ratio"] for f in spike_findings), default=0.0), 2),
                 "threshold": {"warn_power_ratio": warn_pr, "fail_power_ratio": fail_pr, "warn_z": warn_z, "fail_z": fail_z},
-                "extra": {"evaluated_volumes": n_vols},
-                "findings": spike_findings[:50],
+                "extra": {"evaluated_volumes": n_vols, **cap_info},
+                "findings": listed,
             }
         )
     else:
@@ -2425,6 +2471,7 @@ def assess_local_quality(
             status = _status_for_severity(cfg_zip["severity"], "warn")
         else:
             status = "pass"
+        listed, cap_info = _capped_findings(zip_findings, 25)
         checks_out.append(
             {
                 "id": "zipper_line",
@@ -2437,8 +2484,8 @@ def assess_local_quality(
                 ),
                 "value": round(max((f["z_score"] for f in zip_findings), default=0.0), 3),
                 "threshold": {"warn_z": warn_z, "fail_z": fail_z, "min_excess_ratio": min_ratio},
-                "extra": {"evaluated_volumes": n_vols},
-                "findings": zip_findings[:25],
+                "extra": {"evaluated_volumes": n_vols, **cap_info},
+                "findings": listed,
             }
         )
 
@@ -2678,6 +2725,7 @@ def assess_local_quality(
                 status = "pass"
             n_eval_vols = len(evaluated_vol_indices)
             eff_max_diff = max_gsr_diff if max_gsr_diff is not None else 0.0
+            listed, cap_info = _capped_findings(ghost_findings, 50)
             checks_out.append(
                 {
                     "id": "pe_ghosting",
@@ -2690,8 +2738,8 @@ def assess_local_quality(
                     ),
                     "value": round(max((max(f["gsr_diff"], f["worst_ro_strip_diff"]) for f in ghost_findings), default=eff_max_diff), 5),
                     "threshold": {"warn_gsr_diff": warn_g, "fail_gsr_diff": fail_g},
-                    "extra": {"evaluated_slices": evaluated_slices, "evaluated_volumes": n_eval_vols},
-                    "findings": ghost_findings[:50],
+                    "extra": {"evaluated_slices": evaluated_slices, "evaluated_volumes": n_eval_vols, **cap_info},
+                    "findings": listed,
                 }
             )
 

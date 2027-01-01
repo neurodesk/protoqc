@@ -19,6 +19,16 @@ def _status_for_severity(severity: str, level: str) -> str:
     return "warn"
 
 
+def _capped_findings(findings: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Findings to store, plus ``extra`` fields that keep the full count and slice list when capped."""
+    if len(findings) <= limit:
+        return findings, {}
+    return findings[:limit], {
+        "total_findings": len(findings),
+        "flagged_slices": sorted({int(f["slice"]) for f in findings}),
+    }
+
+
 def _robust_mad_sigma(values: np.ndarray, floor: float = 1e-6) -> tuple[float, float]:
     arr = np.asarray(values, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
@@ -846,6 +856,7 @@ def assess_image_slices(
             )
 
         status = "pass" if not blank_flags else _status_for_severity(cfg_blank["severity"], "fail")
+        listed, cap_info = _capped_findings(blank_flags, 50)
         checks_out.append(
             {
                 "id": "blank_slice",
@@ -857,8 +868,8 @@ def assess_image_slices(
                     else f"Detected {len(blank_flags)} blank/corrupted/non-finite slice event(s)."
                 ),
                 "value": len(blank_flags),
-                "extra": {"evaluated_volumes": n_vols},
-                "findings": blank_flags[:50],
+                "extra": {"evaluated_volumes": n_vols, **cap_info},
+                "findings": listed,
             }
         )
     else:

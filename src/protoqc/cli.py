@@ -13,7 +13,7 @@ import yaml
 
 from .calibrate import calibrate_protocol, load_baseline
 from .engine import METRIC_CATALOG, TOOL_VERSION, assess, assess_path, exit_code_for_report
-from .io_loader import InputLoadError, load_series
+from .io_loader import GUESSED_SLICE_AXIS_SOURCES, InputLoadError, load_series
 from .phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
 from .profile import (
     PRESET_NAMES,
@@ -207,7 +207,7 @@ def _cmd_init_profile(args: argparse.Namespace) -> int:
     except (ProfileValidationError, InputLoadError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
-    if series.metadata.get("SliceAxisSource") in ("default", "inferred_geometry"):
+    if series.metadata.get("SliceAxisSource") in GUESSED_SLICE_AXIS_SOURCES:
         print(
             "warning: slice axis could not be inferred from NIfTI header or BIDS sidecar; "
             "omitted geometry.slice_axis and acquisition.num_slices from the draft. "

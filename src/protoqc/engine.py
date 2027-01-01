@@ -12,7 +12,13 @@ from typing import Any
 import nibabel as nib
 import numpy as np
 
-from .io_loader import InputLoadError, LoadedSeries, get_reference_volume_3d, load_series
+from .io_loader import (
+    GUESSED_SLICE_AXIS_SOURCES,
+    InputLoadError,
+    LoadedSeries,
+    get_reference_volume_3d,
+    load_series,
+)
 from .local_qc import assess_local_quality, build_masks
 from .missing_slices import assess_header_missing_slices, assess_image_slices
 from .profile import base_preset_name, load_profile, profile_sha256
@@ -608,16 +614,40 @@ def validate_baseline_dict(data: Any, *, min_reference_scans: int = 2) -> dict[s
     return data
 
 
+# Header findings that hold whichever axis the slices run along.
+_AXIS_INDEPENDENT_FINDINGS = frozenset({"singular_spatial_affine", "pixdim_affine_scale_mismatch"})
+
+
 def _withhold_unsupported_checks(
     series: LoadedSeries, profile: dict[str, Any], checks: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Mark checks UNAVAILABLE when the input cannot support their result."""
     unreadable = series.unreadable_files
-    if not unreadable:
-        return checks
+    axis_source = series.metadata.get("SliceAxisSource")
+    withhold_guessed = (
+        profile["geometry"]["slice_axis_fallback"] == "unavailable" and axis_source in GUESSED_SLICE_AXIS_SOURCES
+    )
+    slice_check_ids = {m["id"] for m in METRIC_CATALOG if m["category"] == "missing_slices"}
     out: list[dict[str, Any]] = []
     for chk in checks:
-        if chk["id"] == "missing_slice_header" and chk["status"] != "fail":
+        if (
+            withhold_guessed
+            and chk["id"] in slice_check_ids
+            and chk["status"] != "skipped"
+            and not any(f.get("kind") in _AXIS_INDEPENDENT_FINDINGS for f in chk["findings"])
+        ):
+            chk = {
+                "id": chk["id"],
+                "status": "unavailable",
+                "severity": chk["severity"],
+                "message": (
+                    f"Slice axis was not declared (source: {axis_source}) and "
+                    "geometry.slice_axis_fallback is 'unavailable'. Set geometry.slice_axis."
+                ),
+                "value": None,
+                "findings": [],
+            }
+        if unreadable and chk["id"] == "missing_slice_header" and chk["status"] != "fail":
             chk = {
                 **chk,
                 "status": "unavailable",

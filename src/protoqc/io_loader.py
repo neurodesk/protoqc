@@ -31,6 +31,8 @@ UNCOMPRESSED_TRANSFER_SYNTAXES = {
 ENHANCED_MR_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.4.1"
 MR_IMAGE_SOP_CLASS_UIDS = frozenset({"1.2.840.10008.5.1.4.1.1.4", ENHANCED_MR_SOP_CLASS_UID})
 DICOM_FILE_SUFFIXES = frozenset({".dcm", ".dicom", ".ima"})
+# SliceAxisSource values for an axis that nothing declared.
+GUESSED_SLICE_AXIS_SOURCES = ("inferred_geometry", "default")
 
 
 class InputLoadError(RuntimeError):

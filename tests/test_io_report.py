@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import nibabel as nib
+import numpy as np
 import pytest
 import yaml
 
@@ -11,6 +14,7 @@ from protoqc.cli import main as cli_main
 from protoqc.engine import assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
 from protoqc.phantom import generate_phantom, write_phantom_dicom, write_phantom_nifti
+from protoqc.profile import ProfileValidationError, load_profile
 
 DWI_BVALS = [0.0, 0.0, 1000.0, 1000.0, 1000.0, 1000.0]
 
@@ -156,3 +160,64 @@ def test_nifti_slice_axis_on_dicom_input_says_what_to_do(
     drafted = tmp_path / "drafted.yaml"
     assert cli_main(["init-profile", str(series_dir), "--out", str(drafted)]) == 0
     assert cli_main(["run", str(series_dir), "--profile", str(drafted), "--out", str(tmp_path / "ok")]) == 0
+
+
+def _fallback_profile(tmp_path: Path, **geometry: str) -> Path:
+    prof = tmp_path / f"fallback_{'_'.join(geometry.values())}.yaml"
+    prof.write_text(
+        yaml.safe_dump({"profile_version": 1, "name": "study", "extends": "t1w-3d", "geometry": geometry})
+    )
+    return prof
+
+
+def _bare_nifti(tmp_path: Path, shape: tuple[int, int, int], sidecar: dict | None = None) -> Path:
+    vol, aff, _ = generate_phantom(shape=shape, voxel_sizes_mm=(2.0, 2.0, 2.0), seed=13)
+    path = tmp_path / "scan.nii.gz"
+    nib.save(nib.Nifti1Image(vol.astype(np.float32), aff), path)
+    if sidecar is not None:
+        (tmp_path / "scan.json").write_text(json.dumps(sidecar))
+    return path
+
+
+@pytest.mark.parametrize(
+    "shape,source", [((64, 64, 36), "inferred_geometry"), ((48, 48, 48), "default")]
+)
+def test_guessed_slice_axis_withholds_slice_checks_when_asked(
+    tmp_path: Path, shape: tuple[int, int, int], source: str
+) -> None:
+    # A SliceTiming length that disagrees with the guessed axis must not FAIL on a guess.
+    nii = _bare_nifti(tmp_path, shape, sidecar={"SliceTiming": [0.0, 0.1, 0.2]})
+
+    guess = assess_path(nii, profile_path=_fallback_profile(tmp_path, slice_axis_fallback="guess"))
+    withheld = assess_path(nii, profile_path=_fallback_profile(tmp_path, slice_axis_fallback="unavailable"))
+
+    assert withheld.payload["input"]["slice_axis_source"] == source
+    assert _check(guess, "missing_slice_header")["status"] == "fail"
+    assert _check(guess, "blank_slice")["status"] == "pass"
+    for check_id in (
+        "missing_slice_header",
+        "blank_slice",
+        "slice_discontinuity",
+        "slice_intensity_jump",
+        "duplicate_slice",
+        "interleave_modulation",
+    ):
+        check = _check(withheld, check_id)
+        assert (check["status"], check["findings"]) == ("unavailable", []), check_id
+    assert _check(withheld, "temporal_slice_dropout")["status"] == "skipped"
+    assert withheld.payload["verdict"] == "UNAVAILABLE"
+
+
+def test_a_declared_slice_axis_is_not_a_guess(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (64, 64, 36))
+    prof = _fallback_profile(tmp_path, slice_axis="2", slice_axis_fallback="unavailable")
+
+    report = assess_path(nii, profile_path=prof)
+
+    assert _check(report, "blank_slice")["status"] == "pass"
+
+
+def test_slice_axis_fallback_is_validated(tmp_path: Path) -> None:
+    with pytest.raises(ProfileValidationError, match="slice_axis_fallback"):
+        load_profile(_fallback_profile(tmp_path, slice_axis_fallback="maybe"))
+    assert load_profile(preset="t1w-3d")["geometry"]["slice_axis_fallback"] == "guess"

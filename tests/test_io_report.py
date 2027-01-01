@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import json
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import pydicom
 import pytest
 import yaml
 from scipy import ndimage
@@ -19,8 +21,8 @@ from scipy import ndimage
 from protoqc import phantom
 from protoqc.cli import build_parser
 from protoqc.cli import main as cli_main
-from protoqc.engine import METRIC_CATALOG, assess_path, exit_code_for_report
-from protoqc.io_loader import load_series
+from protoqc.engine import METRIC_CATALOG, assess, assess_path, exit_code_for_report
+from protoqc.io_loader import InputLoadError, load_series
 from protoqc.phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
 from protoqc.profile import ProfileValidationError, load_profile
 from protoqc.report import write_outputs
@@ -77,6 +79,32 @@ def test_a_parent_bval_is_ignored_outside_a_bids_dataset(tmp_path: Path) -> None
     assert load_series(nii).bvals is None
 
 
+def test_negative_bvalue_is_an_input_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    nii = _bids_dwi(tmp_path)
+    _write_bval(tmp_path / "dwi.bval", [-1.0, 0.0, 1000.0, 1000.0, 1000.0, 1000.0])
+
+    assert cli_main(["run", str(nii), "--preset", "dwi-4d", "--html", "--out", str(tmp_path / "out")]) == 3
+    err = capsys.readouterr().err
+    assert "Negative b-value -1" in err and "dwi.bval" in err
+    assert "internal error" not in err
+
+
+def test_negative_bvalue_in_enhanced_dicom_is_an_input_error(tmp_path: Path) -> None:
+    vol, _, meta = generate_phantom(shape=(32, 32, 8), n_volumes=2, seed=7)
+    series_dir = write_phantom_dicom(vol, (2.0, 2.0, 2.0), meta, tmp_path / "dcm", enhanced=True, seed=7)
+    path = next(series_dir.glob("*.dcm"))
+    ds = pydicom.dcmread(path)
+    frames = ds.PerFrameFunctionalGroupsSequence
+    for number, frame in enumerate(frames):
+        diffusion = pydicom.Dataset()
+        diffusion.DiffusionBValue = -5.0 if number < len(frames) // 2 else 1000.0
+        frame.MRDiffusionSequence = [diffusion]
+    ds.save_as(path)
+
+    with pytest.raises(InputLoadError, match="Negative b-value -5"):
+        load_series(series_dir)
+
+
 @pytest.mark.parametrize("how", ["preset", "extends", "filename"])
 def test_diffusion_run_without_bvalues_warns(tmp_path: Path, how: str) -> None:
     nii = _bids_dwi(tmp_path, suffix="dwi" if how == "filename" else "bold")
@@ -103,8 +131,8 @@ def _dicom_series(tmp_path: Path) -> Path:
     return write_phantom_dicom(vol, (1.5, 1.5, 1.5), meta, tmp_path / "dcm", seed=11)
 
 
-# 64 bytes: not even a preamble. 400: parses, but has no image tags. 800: has Rows, no PixelData.
-@pytest.mark.parametrize("keep_bytes", [0, 64, 400, 800])
+# 64 bytes: not even a preamble. 131: cut inside the "DICM" marker. 400: parses, but has no image tags. 800: has Rows, no PixelData.
+@pytest.mark.parametrize("keep_bytes", [0, 64, 131, 400, 800])
 @pytest.mark.parametrize("extension", [".dcm", ""])
 def test_truncated_dicom_file_makes_the_verdict_unavailable(
     tmp_path: Path, keep_bytes: int, extension: str
@@ -145,6 +173,44 @@ def test_non_dicom_clutter_in_a_series_directory_is_ignored(tmp_path: Path) -> N
 
     assert report.payload["verdict"] == "PASS"
     assert report.payload["input"]["warnings"] == []
+
+
+@pytest.mark.parametrize("name", ["README", "README.txt", "notes_1.txt", "slice_0032.json", "LOCK"])
+@pytest.mark.parametrize("extension", [".dcm", ""])
+def test_empty_clutter_in_a_series_directory_is_ignored(tmp_path: Path, name: str, extension: str) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        path.rename(path.with_suffix(extension))
+    (series_dir / name).write_bytes(b"")
+
+    report = assess_path(series_dir)
+
+    assert (report.payload["verdict"], report.payload["input"]["warnings"]) == ("PASS", [])
+
+
+@pytest.mark.parametrize(
+    "content", [b"", b"\0" * 100, b"II*\0" + b"\7" * 90, b"\7" * 128 + b"D", b"disk error"],
+    ids=["empty", "zeros", "other-preamble", "first-marker-letter", "garbage"],
+)
+def test_damaged_file_named_like_the_series_is_part_of_it(tmp_path: Path, content: bytes) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        path.rename(path.with_name(f"1.3.12.{path.stem[-4:]}.77"))
+    (series_dir / "1.3.12.0032.77").write_bytes(content)
+
+    report = assess_path(series_dir)
+
+    assert report.payload["verdict"] == "UNAVAILABLE"
+    assert any("1.3.12.0032.77" in w for w in report.payload["input"]["warnings"])
+
+
+def test_empty_file_among_hash_named_files_is_part_of_the_series(tmp_path: Path) -> None:
+    series_dir = _dicom_series(tmp_path)
+    for path in sorted(series_dir.glob("*.dcm")):
+        last = path.rename(path.with_name(hashlib.md5(path.stem.encode()).hexdigest().upper()))
+    last.write_bytes(b"")
+
+    assert assess_path(series_dir).payload["verdict"] == "UNAVAILABLE"
 
 
 def _check(report, check_id: str) -> dict:
@@ -215,6 +281,76 @@ def test_guessed_slice_axis_withholds_slice_checks_when_asked(
         assert (check["status"], check["findings"]) == ("unavailable", []), check_id
     assert _check(withheld, "temporal_slice_dropout")["status"] == "skipped"
     assert withheld.payload["verdict"] == "UNAVAILABLE"
+
+
+def test_guessed_slice_axis_withholds_acquisition_rules_that_depend_on_it(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (48, 64, 64), sidecar={"SliceThickness": 2.0, "RepetitionTime": 2.0})
+    prof = tmp_path / "study.yaml"
+    rules = {
+        "num_slices": 64,
+        "coverage_mm": {"min": 1.0},
+        "slice_spacing_mm": 2.0,
+        "slice_thickness_mm": 2.0,
+        "matrix_shape": [48, 64, 64],
+        "tr_ms": 2000,
+    }
+
+    def statuses(fallback: str) -> dict[str, str]:
+        text = {"profile_version": 1, "name": "s", "geometry": {"slice_axis_fallback": fallback}, "acquisition": rules}
+        prof.write_text(yaml.safe_dump(text))
+        report = assess_path(nii, profile_path=prof)
+        assert report.payload["verdict"] == ("UNAVAILABLE" if fallback == "unavailable" else "FAIL")
+        return {row["field"]: row["status"] for row in report.payload["acquisition_conformance"]}
+
+    guessed = statuses("guess")
+    assert guessed.pop("num_slices") == "fail"
+    assert set(guessed.values()) == {"pass"}
+    # The sidecar declares the thickness; the spacing is read off the guessed axis.
+    assert statuses("unavailable") == {
+        "num_slices": "unavailable",
+        "coverage_mm": "unavailable",
+        "slice_spacing_mm": "unavailable",
+        "slice_thickness_mm": "pass",
+        "matrix_shape": "pass",
+        "tr_ms": "pass",
+    }
+
+
+@pytest.mark.parametrize(
+    "shape,pe,n_timed,axis,source",
+    [
+        ((48, 64, 64), "i", 64, 2, "default"),  # not the odd axis: it carries phase encoding
+        ((48, 64, 64), "i", None, 2, "default"),
+        ((64, 64, 36), "k-", None, 1, "default"),
+        ((48, 64, 64), "j-", 64, 2, "bids_slice_timing"),
+        ((48, 64, 64), None, 64, 2, "default"),
+        ((40, 48, 64), None, 48, 1, "bids_slice_timing"),
+        ((64, 64, 36), "j", 36, 2, "bids_slice_timing"),
+        ((64, 64, 36), "j", None, 2, "inferred_geometry"),
+        # Lost slices must not move the axis to one that happens to have the full count.
+        ((64, 64, 63), "j", 64, 2, "inferred_geometry"),
+        ((64, 64, 36), "j", 64, 2, "inferred_geometry"),
+        ((63, 64, 64), "j", 64, 0, "inferred_geometry"),
+        ((60, 64, 59), "j", 60, 2, "default"),
+    ],
+)
+def test_sidecar_evidence_picks_or_rules_out_a_slice_axis(
+    tmp_path: Path, shape: tuple[int, int, int], pe: str | None, n_timed: int | None, axis: int, source: str
+) -> None:
+    sidecar: dict = {} if pe is None else {"PhaseEncodingDirection": pe}
+    if n_timed is not None:
+        sidecar["SliceTiming"] = [0.0] * n_timed
+
+    series = load_series(_bare_nifti(tmp_path, shape, sidecar=sidecar))
+
+    assert (series.slice_axis, series.metadata["SliceAxisSource"]) == (axis, source)
+
+
+def test_phase_encoding_axis_from_the_profile_is_not_guessed_as_slice_axis(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (48, 64, 64))
+    report = assess_path(nii, profile_path=_fallback_profile(tmp_path, phase_encode_axis="i"))
+
+    assert report.payload["input"]["slice_axis"] == 2
 
 
 def test_a_declared_slice_axis_is_not_a_guess(tmp_path: Path) -> None:
@@ -354,6 +490,60 @@ def test_4d_findings_get_a_thumbnail_of_the_flagged_volume(tmp_path: Path) -> No
     assert not red[margin:-margin, margin:-margin].any()
     assert page == _html_for(report, tmp_path)
     assert 'src="http' not in page
+
+
+@pytest.mark.parametrize(
+    "bvals,text",
+    [
+        (DWI_BVALS, "the voxelwise median of 2 volumes with b = 0"),
+        ([5.0, *DWI_BVALS[2:], 1000.0], "volume 0 only"),
+        ([-1.0, *DWI_BVALS[1:]], "the voxelwise median of 2 volumes with b = -1"),
+        (None, "the voxelwise median of 6 volumes"),
+    ],
+)
+def test_html_names_the_reference_volume(tmp_path: Path, bvals: list[float] | None, text: str) -> None:
+    series = load_series(_bids_dwi(tmp_path))
+    series.bvals = bvals
+    report = assess(series, load_profile(preset="dwi-4d"))
+
+    assert f"The mosaic shows {text} (reference volume" in _visible_text(_html_for(report, tmp_path))
+
+
+def _scan_with_zippers(tmp_path: Path, n_volumes: int, slices: list[int]) -> Path:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), seed=3)
+    vol, aff, meta, _ = apply_injections(vol, aff, meta, [f"zipper:{z}:12" for z in slices])
+    if n_volumes > 1:
+        vol = np.stack([vol] * n_volumes, axis=3)
+    return write_phantom_nifti(vol, aff, meta, tmp_path / "zip.nii.gz")[0]
+
+
+@pytest.mark.parametrize("max_images", [200, 10])
+def test_html_says_how_many_findings_it_leaves_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_images: int
+) -> None:
+    monkeypatch.setattr("protoqc.report._MAX_THUMBNAILS", max_images)
+    report = assess_path(_scan_with_zippers(tmp_path, 30, [10]), preset="epi-bold")
+    zipper = _check(report, "zipper_line")
+    total, listed = zipper["extra"]["total_findings"], len(zipper["findings"])
+    assert total > listed
+    others = [c for c in report.payload["checks"] if c["findings"] and c is not zipper]
+    assert others == []
+
+    page = _html_for(report, tmp_path)
+
+    shown = len(_thumbnails(page))
+    assert shown == min(listed, max_images)
+    assert f"{total - shown} more finding(s) not shown." in _visible_text(page)
+    assert f"{listed} of {total} finding(s) listed" in _visible_text(page)
+
+
+def test_html_says_when_a_3d_check_lists_only_some_findings(tmp_path: Path) -> None:
+    report = assess_path(_scan_with_zippers(tmp_path, 1, list(range(3, 33))), preset="t1w-3d")
+    zipper = _check(report, "zipper_line")
+    total, listed = zipper["extra"]["total_findings"], len(zipper["findings"])
+    assert total > listed
+
+    assert f"{listed} of {total} finding(s) listed" in _visible_text(_html_for(report, tmp_path))
 
 
 # ---------------------------------------------------------------------------

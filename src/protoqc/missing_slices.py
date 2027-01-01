@@ -97,44 +97,79 @@ def _abrupt_dropout_indices(fg_frac: np.ndarray, *, max_ratio: float, min_outsid
 
     A lost slice has normal anatomy right up to it on both sides. A neck or a crown can be just
     as thin, but it gets there gradually, so each run is compared with the slices next to it and
-    never with the rest of the volume.
+    never with the rest of the volume. A run qualifies when every slice in it stays below
+    ``max_ratio`` times the smaller of its two sides, where a side is the larger of the two slices
+    next to the run. Both sides enter alike, so the slice order cannot change the answer.
     """
     n = int(fg_frac.shape[0])
     flagged: set[int] = set()
     for start in range(1, n - 1):
         before = float(np.max(fg_frac[max(0, start - 2) : start]))
-        if before < min_outside or fg_frac[start] >= max_ratio * before:
+        if before < min_outside:
             continue
-        stop = start
-        while stop < n and fg_frac[stop] < max_ratio * before:
-            stop += 1
-        if stop >= n:
-            continue
-        after = float(np.max(fg_frac[stop : stop + 2]))
-        if after < min_outside or fg_frac[stop - 1] >= max_ratio * after:
-            continue
-        limit = max_ratio * min(before, after)
-        flagged.update(k for k in range(start, stop) if fg_frac[k] < limit)
+        peak = 0.0
+        for stop in range(start + 1, n):
+            peak = max(peak, float(fg_frac[stop - 1]))
+            if peak >= max_ratio * before:
+                break
+            after = float(np.max(fg_frac[stop : stop + 2]))
+            if after >= min_outside and peak < max_ratio * after:
+                flagged.update(range(start, stop))
     return flagged
 
 
-_ERASED_FRINGE_VOX = 15
+_CUT_FRINGE_VOX = 15
+_SLAB_MIN_TISSUE_SHARE = 0.10
 
 
-def _erased_region(vol_sl: np.ndarray) -> np.ndarray:
+def _lost_slabs(zeros: np.ndarray, tissue: np.ndarray) -> np.ndarray:
+    """Exact-zero voxels of a slice-last volume that were lost with a slice or a short slab.
+
+    Losing part of a slice, or of several slices in a row, blanks a broad patch of tissue that
+    vanishes at one slice and comes back at one slice, with tissue on both sides along the slice
+    axis. A defacing cut is a solid block that reaches the surface of the volume, and its own
+    surface runs obliquely through the slices, so neighbouring voxels enter and leave it at
+    different slices. Zero runs along the slice axis are therefore grouped by where they start and
+    stop. A group is a lost slab when tissue bounds both its ends, it is no deeper than half of the
+    slices that hold tissue, and it covers more than ``_SLAB_MIN_TISSUE_SHARE`` of the tissue in
+    the two slices next to it. In 8 defaced T1w scans cut along each axis, the largest group a torn
+    edge gave was 7 percent, and below 4 percent in all but one case.
+    """
+    nz = zeros.shape[2]
+    area = np.count_nonzero(tissue, axis=(0, 1))
+    max_depth = np.count_nonzero(area) / 2
+    slabs = np.zeros_like(zeros)
+    stop = np.full(zeros.shape[:2], nz)  # first non-zero slice at or after z
+    for z in range(nz - 1, 0, -1):
+        stop = np.where(zeros[:, :, z], stop, z)
+        x, y = np.nonzero(zeros[:, :, z] & tissue[:, :, z - 1] & (stop < nz))
+        bounded = tissue[x, y, stop[x, y]]
+        x, y = x[bounded], y[bounded]
+        ends = stop[x, y]
+        for end, size in enumerate(np.bincount(ends)):
+            if 0 < end - z <= max_depth and size > _SLAB_MIN_TISSUE_SHARE * 0.5 * (area[z - 1] + area[end]):
+                group = ends == end
+                slabs[x[group], y[group], z:end] = True
+    return slabs
+
+
+def _cut_region(vol_sl: np.ndarray, mask_sl: np.ndarray) -> np.ndarray:
     """Exact-zero voxels of a slice-last volume that belong to a solid erased block (defacing).
 
-    The block itself must be at least 4 slices deep. Its edge is often torn, with zero patches only
-    one or two slices deep, so zeros within ``_ERASED_FRINGE_VOX`` of it in-plane count as well. A
-    zeroed or half-zeroed slice is a real defect one slice thick: where it touches a cut, only that
-    fringe is hidden and the rest stays in view.
+    Lost slabs are set aside first, so a cut never hides one (see ``_lost_slabs``). Of the other
+    zeros, the block must be at least 4 slices deep. Its edge is often torn, with zero patches only
+    one or two slices deep, so zeros within ``_CUT_FRINGE_VOX`` of it in-plane count as well. Air
+    that was set to zero looks the same and is included.
     """
     zeros = vol_sl == 0.0
+    signal = vol_sl[mask_sl & np.isfinite(vol_sl)]
+    tissue = vol_sl > 0.25 * float(np.median(signal)) if signal.size else np.zeros_like(zeros)
+    zeros &= ~_lost_slabs(zeros, tissue & ~zeros)
     core = ndimage.binary_opening(zeros, structure=np.ones((3, 3, 4), dtype=bool))
     if not np.any(core):
         return core
-    fringe = ndimage.maximum_filter(core, size=(2 * _ERASED_FRINGE_VOX + 1, 2 * _ERASED_FRINGE_VOX + 1, 1), mode="constant")
-    return zeros & fringe
+    width = 2 * _CUT_FRINGE_VOX + 1
+    return zeros & ndimage.maximum_filter(core, size=(width, width, 1), mode="constant")
 
 
 def _orient_slice_last(volume: np.ndarray, slice_axis: int) -> np.ndarray:
@@ -692,16 +727,22 @@ def assess_image_slices(
     for z in range(nz):
         if np.any(mask_sl[:, :, z]):
             corr_mask_sl[:, :, z] = ndimage.binary_dilation(mask_sl[:, :, z], iterations=3)
-    # Where the edge of a defacing cut moves between two slices, tissue is compared with erased
-    # voxels, which is no evidence of a lost slice. Compare only voxels erased in neither slice.
-    kept_sl = ~_erased_region(vol3d)
+    # Where the edge of a defacing cut moves between slices, tissue would be compared with erased
+    # voxels, which is no evidence of a lost slice. Leave those voxels out.
+    zero_sl = vol3d == 0.0
+    cut_sl = _cut_region(vol3d, mask_sl)
+
+    def comparable(*slices: int) -> np.ndarray:
+        """In-plane voxels that the cut spares in all these slices, or that are zero in all of them."""
+        idx = list(slices)
+        return ~np.any(cut_sl[:, :, idx], axis=2) | np.all(zero_sl[:, :, idx], axis=2)
 
     adj_corr = np.full(max(0, nz - 1), np.nan, dtype=np.float64)
     adj_nrmse = np.full(max(0, nz - 1), np.nan, dtype=np.float64)
     adj_exact_eq = np.zeros(max(0, nz - 1), dtype=bool)
     for z in range(nz - 1):
         u_fg = mask_sl[:, :, z] | mask_sl[:, :, z + 1]
-        u_corr = (corr_mask_sl[:, :, z] | corr_mask_sl[:, :, z + 1]) & kept_sl[:, :, z] & kept_sl[:, :, z + 1]
+        u_corr = (corr_mask_sl[:, :, z] | corr_mask_sl[:, :, z + 1]) & comparable(z, z + 1)
         a = vol3d[:, :, z]
         b = vol3d[:, :, z + 1]
         adj_corr[z] = _ncc_masked(a, b, u_corr)
@@ -715,10 +756,10 @@ def assess_image_slices(
     skip_corr = np.full(nz, np.nan, dtype=np.float64)
     pred_err = np.full(nz, np.nan, dtype=np.float64)
     for z in range(1, nz - 1):
-        kept_nbrs = kept_sl[:, :, z - 1] & kept_sl[:, :, z + 1]
-        u_skip = (corr_mask_sl[:, :, z - 1] | corr_mask_sl[:, :, z + 1]) & kept_nbrs
+        u_nbrs = corr_mask_sl[:, :, z - 1] | corr_mask_sl[:, :, z + 1]
+        u_skip = u_nbrs & comparable(z - 1, z + 1)
         skip_corr[z] = _ncc_masked(vol3d[:, :, z - 1], vol3d[:, :, z + 1], u_skip)
-        u_pred = (corr_mask_sl[:, :, z] & kept_nbrs | u_skip) & kept_sl[:, :, z]
+        u_pred = (corr_mask_sl[:, :, z] | u_nbrs) & comparable(z - 1, z, z + 1)
         if np.any(u_pred):
             pred = 0.5 * (vol3d[:, :, z - 1] + vol3d[:, :, z + 1])
             pred_err[z] = _nrmse_masked(vol3d[:, :, z], pred, u_pred)

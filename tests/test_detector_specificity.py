@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import nibabel as nib
@@ -21,6 +22,7 @@ LOCAL_QUALITY_CHECKS = (
     "zipper_line",
     "pe_ghosting",
 )
+ONLY_SLICES = {c: {"enabled": False} for c in LOCAL_QUALITY_CHECKS}
 AXIAL = np.diag([2.0, 2.0, 2.0, 1.0])
 
 
@@ -83,6 +85,45 @@ def test_lost_slices_are_blank_slices_wherever_they_are(tmp_path: Path, lost: li
     assert [f["slice"] for f in check["findings"]] == lost
 
 
+def _head_with_steps() -> np.ndarray:
+    """Cross-sections that grow slowly from one end and jump at the other, as a cropped scan has."""
+    rng = np.random.default_rng(5)
+    radius = np.r_[np.linspace(3, 9, 12), np.full(6, 24), np.linspace(24, 20, 6)]
+    x, y = np.ogrid[:64, :64]
+    body = ((x - 32) ** 2 + (y - 32) ** 2)[:, :, None] < (radius**2)[None, None, :]
+    shape = (64, 64, len(radius))
+    return np.where(body, _textured(shape, rng), 0.0) + _air(shape, rng)
+
+
+@pytest.mark.parametrize(
+    ("make", "lost"),
+    [
+        (lambda: _head_on_neck()[:, :, :21:2], [4]),
+        (lambda: _head_on_neck()[:, :, :21:2], [7]),
+        (lambda: _head_on_neck(6.0)[:, :, ::3], [3, 4]),
+        (lambda: _head_on_neck(), [14, 15]),
+        (lambda: _head_on_neck(), []),
+        (lambda: _head_with_steps(), [11]),
+        (lambda: _head_with_steps(), [12]),
+        (lambda: _head_with_steps(), []),
+        (lambda: _brain_in_air(), [3, 30]),
+        (lambda: _brain_in_air(), []),
+    ],
+)
+def test_blank_slices_do_not_depend_on_slice_order(
+    tmp_path: Path, make: Callable[[], np.ndarray], lost: list[int]
+) -> None:
+    vol = make()
+    vol[:, :, lost] *= 0.02
+    last = vol.shape[2] - 1
+
+    forward = _check(_assess(tmp_path, vol, **ONLY_SLICES), "blank_slice")
+    backward = _check(_assess(tmp_path, vol[:, :, ::-1], **ONLY_SLICES), "blank_slice")
+
+    assert [f["slice"] for f in forward["findings"]] == lost
+    assert sorted(last - f["slice"] for f in backward["findings"]) == lost
+
+
 def _defaced_head() -> np.ndarray:
     """A head with very bright fat in front; the defacing cut steps back into that fat at slice 20.
 
@@ -123,6 +164,37 @@ def _brain_in_air() -> np.ndarray:
     x, y, z = np.ogrid[:64, :64, :36]
     head = ((x - 32) / 19) ** 2 + ((y - 26) / 19) ** 2 + ((z - 18) / 24) ** 2 < 1
     return np.where(head, _textured(shape, rng), 0.0) + _air(shape, rng)
+
+
+@pytest.mark.parametrize("zeroed_air", [False, True], ids=["noisy-air", "zeroed-air"])
+@pytest.mark.parametrize("depth", [1, 2, 4, 10, 16])
+@pytest.mark.parametrize("width", [20, 32])
+def test_partly_lost_slices_are_found_at_any_depth(tmp_path: Path, zeroed_air: bool, depth: int, width: int) -> None:
+    vol = _brain_in_air()
+    if zeroed_air:
+        vol[vol < 55] = 0.0
+    first = 18 - depth // 2
+    vol[:, :width, first : first + depth] = 0.0
+    check = _check(_assess(tmp_path, vol, **ONLY_SLICES), "slice_discontinuity")
+
+    assert check["status"] == "fail"
+    edges = {first} if depth == 1 else {first - 1, first + depth - 1}
+    found = {f["slice"] for f in check["findings"]}
+    assert found and found <= edges
+
+
+def test_air_set_to_zero_is_not_a_lost_slice(tmp_path: Path) -> None:
+    for vol in (_brain_in_air(), _defaced_head()):
+        vol[vol < 55] = 0.0
+        assert _check(_assess(tmp_path, vol, **ONLY_SLICES), "slice_discontinuity")["status"] == "pass"
+
+
+def test_defaced_scan_still_shows_a_partly_lost_slab(tmp_path: Path) -> None:
+    vol = _defaced_head()
+    vol[:, :40, 28:33] = 0.0
+    check = _check(_assess(tmp_path, vol), "slice_discontinuity")
+    assert check["status"] == "fail"
+    assert [f["slice"] for f in check["findings"]] == [27, 32]
 
 
 def test_ghost_fading_away_from_the_head_is_not_a_zipper(tmp_path: Path) -> None:

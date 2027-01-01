@@ -18,7 +18,7 @@ import nibabel as nib
 import numpy as np
 
 from .engine import QCReport
-from .io_loader import get_reference_volume_3d
+from .io_loader import choose_reference_volumes, get_reference_volume_3d
 from .local_qc import _orient_slice_last
 
 
@@ -156,6 +156,11 @@ def _render_mosaic_png_bytes(report: QCReport, max_tiles: int = 12) -> bytes:
 _MAX_THUMBNAILS = 200
 
 
+def _total_findings(check: dict[str, Any]) -> int:
+    """Findings a check made, which is more than it lists when it caps the list."""
+    return check.get("extra", {}).get("total_findings", len(check.get("findings", [])))
+
+
 def _volume_finding_targets(report: QCReport) -> list[tuple[tuple[int, int], dict[str, Any]]]:
     """Group the findings that name a volume by the (volume, slice) image that shows them."""
     data = report.series.data
@@ -164,7 +169,7 @@ def _volume_finding_targets(report: QCReport) -> list[tuple[tuple[int, int], dic
     n_slices, n_vols = data.shape[report.series.slice_axis], data.shape[3]
     targets: dict[tuple[int, int], dict[str, Any]] = {}
     for chk in report.payload["checks"]:
-        for finding in chk.get("findings", []):
+        for number, finding in enumerate(chk.get("findings", [])):
             volume = finding.get("volume")
             if not isinstance(volume, int) or not 0 <= volume < n_vols:
                 continue
@@ -178,7 +183,10 @@ def _volume_finding_targets(report: QCReport) -> list[tuple[tuple[int, int], dic
             for z in slices:
                 if not isinstance(z, int) or not 0 <= z < n_slices:
                     continue
-                target = targets.setdefault((volume, z), {"checks": [], "notes": [], "row": set(), "col": set()})
+                target = targets.setdefault(
+                    (volume, z), {"checks": [], "notes": [], "row": set(), "col": set(), "findings": set()}
+                )
+                target["findings"].add((chk["id"], number))
                 if chk["id"] not in target["checks"]:
                     target["checks"].append(chk["id"])
                 if note and note not in target["notes"]:
@@ -229,8 +237,21 @@ def _thumbnails_html(report: QCReport) -> str:
             f'src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}"/>'
             f"<figcaption>{html.escape(caption)}</figcaption></figure>"
         )
-    omitted = len(targets) - len(figures)
-    more = f"<p><b>{omitted} more flagged images are not shown.</b> See report.json.</p>" if omitted else ""
+    shown = set().union(*(target["findings"] for _, target in targets[:_MAX_THUMBNAILS]))
+    unpictured = set().union(*(target["findings"] for _, target in targets)) - shown
+    capped = [c for c in report.payload["checks"] if _total_findings(c) > len(c["findings"])]
+    missing = len(unpictured) + sum(_total_findings(c) - len(c["findings"]) for c in capped)
+    more = ""
+    if missing:
+        reasons = []
+        if unpictured:
+            reasons.append(f"This page holds at most {_MAX_THUMBNAILS} images; report.json lists the other findings.")
+        reasons += [
+            f"{c['id']} made {_total_findings(c)} findings and lists the first {len(c['findings'])}; "
+            "extra.flagged_slices in report.json names every slice."
+            for c in capped
+        ]
+        more = f"<p><b>{missing} more finding(s) not shown.</b> {html.escape(' '.join(reasons))}</p>"
     return (
         "<h2>Flagged volumes</h2>"
         '<p class="muted">Each image is the exact volume and slice named by a finding, windowed on that volume. '
@@ -244,16 +265,17 @@ def _reference_volume_note(report: QCReport) -> str:
     """Say which volume of a 4D input the mosaic shows."""
     if report.series.data.ndim != 4:
         return ""
-    _, desc = get_reference_volume_3d(report.series)
-    if match := re.match(r"vol_(\d+)", desc):
-        shown = f"volume {match[1]} only"
-    elif match := re.match(r"median_b(\d+)_n(\d+)", desc):
-        shown = f"the voxelwise median of {match[2]} volumes with b = {match[1]}"
+    series = report.series
+    chosen = choose_reference_volumes(series.data, series.bvals, series.echo_times_ms, series.echo_group_ids)
+    if len(chosen.indices) == 1:
+        shown = f"volume {chosen.indices[0]} only"
     else:
-        shown = f"the voxelwise median of {re.match(r'median_all_n(\d+)', desc)[1]} volumes"
+        shown = f"the voxelwise median of {len(chosen.indices)} volumes"
+        if chosen.bval is not None:
+            shown += f" with b = {chosen.bval:.0f}"
     return (
-        f"<p>4D input with {report.series.data.shape[3]} volumes. The mosaic shows {shown} "
-        f"(reference volume <code>{html.escape(desc)}</code>), not every volume.</p>"
+        f"<p>4D input with {series.data.shape[3]} volumes. The mosaic shows {shown} "
+        f"(reference volume <code>{html.escape(chosen.label)}</code>), not every volume.</p>"
     )
 
 
@@ -343,13 +365,15 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
         st = chk["status"]
         col = {"pass": "#15803d", "warn": "#b45309", "fail": "#b91c1c", "info": "#0284c7", "skipped": "#64748b", "unavailable": "#6d28d9"}.get(st, "#334155")
         value_html = html.escape(_value_text(chk.get("value"))).replace("\n", "<br>")
+        listed, total = len(chk.get("findings", [])), _total_findings(chk)
+        count_text = f"{listed} of {total} finding(s) listed" if total > listed else f"{listed} finding(s)"
         findings_json = html.escape(json.dumps(chk.get("findings", []), sort_keys=True)) if chk.get("findings") else "—"
         check_rows_html.append(
             f"<tr><td><code>{html.escape(chk['id'])}</code></td>"
             f"<td style='color:{col};font-weight:700'>{html.escape(st.upper())}</td>"
             f"<td>{value_html}</td>"
             f"<td>{html.escape(chk.get('message', ''))}</td>"
-            f"<td><details><summary>{len(chk.get('findings', []))} finding(s)</summary><pre>{findings_json}</pre></details></td></tr>"
+            f"<td><details><summary>{count_text}</summary><pre>{findings_json}</pre></details></td></tr>"
         )
 
     # Acquisition conformance table

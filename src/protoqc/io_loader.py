@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Sequence as AbcSequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -93,6 +94,8 @@ class LoadedSeries:
     spatial_affine_scale_mismatch: bool = False
     non_magnitude_component: str | None = None
     sidecar_sources: list[str] = field(default_factory=list)
+    # Acquisition fields read off the slice axis of the image rather than declared in metadata.
+    slice_axis_fields: frozenset[str] = frozenset()
     # Files that belong to the input but could not be read, so the series may be incomplete.
     unreadable_files: list[str] = field(default_factory=list)
 
@@ -203,21 +206,24 @@ def _is_signed_non_magnitude_volume(vol3d: np.ndarray) -> bool:
     return vmin < -0.10 * vmax
 
 
-def select_reference_volume_3d(
+@dataclass(frozen=True)
+class ReferenceVolumes:
+    """Which volumes of a series the 3D reference volume is made from."""
+
+    indices: tuple[int, ...]  # one volume taken as is, or several combined by voxelwise median
+    bval: float | None  # the b-value shell they were chosen from
+    label: str
+
+
+def choose_reference_volumes(
     data: np.ndarray,
     bvals: list[float] | None = None,
     echo_times_ms: list[float] | None = None,
     echo_group_ids: list[int | float] | None = None,
-) -> tuple[np.ndarray, str]:
-    """Select a deterministic 3D structural reference volume from 3D or 4D data.
-
-    For 4D DWI with matching b-values, takes the temporal median across the lowest
-    b-value shell (e.g. b=0). For multi-echo 4D inputs (by EchoTime or EchoNumbers),
-    restricts to the earliest echo so distinct T2* contrasts are not averaged together.
-    Also avoids averaging non-negative magnitude volumes with signed phase/B0 volumes.
-    """
+) -> ReferenceVolumes:
+    """Choose the volumes for the 3D reference; see ``select_reference_volume_3d``."""
     if data.ndim == 3:
-        return data, "vol_0"
+        return ReferenceVolumes((0,), None, "vol_0")
     n_vols = data.shape[3]
     cand_idxs = list(range(n_vols))
     suffix = ""
@@ -240,32 +246,45 @@ def select_reference_volume_3d(
                 suffix = f"_echo{e0}"
     if bvals is not None and len(bvals) == n_vols:
         min_b = min(bvals[i] for i in cand_idxs)
-        low_b_idx = [t for t in cand_idxs if abs(bvals[t] - min_b) <= 50.0]
+        low_b_idx = tuple(t for t in cand_idxs if abs(bvals[t] - min_b) <= 50.0)
+        b_text = int(round(min_b))
         if len(low_b_idx) == 1:
-            t0 = low_b_idx[0]
-            return data[:, :, :, t0], f"vol_{t0}_b{int(round(min_b))}{suffix}"
-        if len(low_b_idx) > 1:
-            sub = data[:, :, :, low_b_idx]
-            any_fin = np.any(np.isfinite(sub), axis=3)
-            med = np.zeros(sub.shape[:3], dtype=np.float64)
-            if np.any(any_fin):
-                with np.errstate(all="ignore"):
-                    med[any_fin] = np.nanmedian(sub[any_fin], axis=1)
-            return np.where(np.isfinite(med), med, 0.0), f"median_b{int(round(min_b))}_n{len(low_b_idx)}{suffix}"
+            return ReferenceVolumes(low_b_idx, min_b, f"vol_{low_b_idx[0]}_b{b_text}{suffix}")
+        return ReferenceVolumes(low_b_idx, min_b, f"median_b{b_text}_n{len(low_b_idx)}{suffix}")
     mag_idxs = [i for i in cand_idxs if not _is_signed_non_magnitude_volume(data[:, :, :, i])]
     if 0 < len(mag_idxs) < len(cand_idxs):
         cand_idxs = mag_idxs
         suffix += "_magnitude"
     if len(cand_idxs) == 1:
-        t0 = cand_idxs[0]
-        return data[:, :, :, t0], f"vol_{t0}{suffix}"
-    sub_all = data[:, :, :, cand_idxs]
-    any_fin_all = np.any(np.isfinite(sub_all), axis=3)
-    med = np.zeros(sub_all.shape[:3], dtype=np.float64)
-    if np.any(any_fin_all):
+        return ReferenceVolumes((cand_idxs[0],), None, f"vol_{cand_idxs[0]}{suffix}")
+    return ReferenceVolumes(tuple(cand_idxs), None, f"median_all_n{len(cand_idxs)}{suffix}")
+
+
+def select_reference_volume_3d(
+    data: np.ndarray,
+    bvals: list[float] | None = None,
+    echo_times_ms: list[float] | None = None,
+    echo_group_ids: list[int | float] | None = None,
+) -> tuple[np.ndarray, str]:
+    """Select a deterministic 3D structural reference volume from 3D or 4D data.
+
+    For 4D DWI with matching b-values, takes the temporal median across the lowest
+    b-value shell (e.g. b=0). For multi-echo 4D inputs (by EchoTime or EchoNumbers),
+    restricts to the earliest echo so distinct T2* contrasts are not averaged together.
+    Also avoids averaging non-negative magnitude volumes with signed phase/B0 volumes.
+    """
+    chosen = choose_reference_volumes(data, bvals, echo_times_ms, echo_group_ids)
+    if data.ndim == 3:
+        return data, chosen.label
+    if len(chosen.indices) == 1:
+        return data[:, :, :, chosen.indices[0]], chosen.label
+    sub = data[:, :, :, list(chosen.indices)]
+    any_fin = np.any(np.isfinite(sub), axis=3)
+    med = np.zeros(sub.shape[:3], dtype=np.float64)
+    if np.any(any_fin):
         with np.errstate(all="ignore"):
-            med[any_fin_all] = np.nanmedian(sub_all[any_fin_all], axis=1)
-    return np.where(np.isfinite(med), med, 0.0), f"median_all_n{len(cand_idxs)}{suffix}"
+            med[any_fin] = np.nanmedian(sub[any_fin], axis=1)
+    return np.where(np.isfinite(med), med, 0.0), chosen.label
 
 
 def _parse_axis_spec(spec: str) -> int | None:
@@ -276,6 +295,11 @@ def _parse_axis_spec(spec: str) -> int | None:
     if s in mapping:
         return mapping[s]
     raise InputLoadError(f"Invalid axis specification: {spec!r}")
+
+
+def _profile_native_axis(spec: str) -> int | None:
+    """Native axis named by a profile axis setting, or None for "auto" and the in-plane "row"/"col"."""
+    return None if str(spec).strip().lower() in ("auto", "row", "col", "column") else _parse_axis_spec(spec)
 
 
 def _parse_bids_axis(direction: Any) -> int | None:
@@ -527,6 +551,12 @@ def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> tuple[P
     return matches[-1], warnings_out
 
 
+def _reject_negative_bvals(bvals: list[float], where: str) -> None:
+    negative = [b for b in bvals if b < 0]
+    if negative:
+        raise InputLoadError(f"Negative b-value {negative[0]:g} in {where}; b-values must be 0 or larger.")
+
+
 def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | None:
     """Index of the value that differs when the other two are equal, else None."""
     a, b, c = values
@@ -543,19 +573,44 @@ def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | No
     return None
 
 
-def _infer_slice_axis_from_geometry(
-    shape3: tuple[int, int, int], zooms3: tuple[float, float, float]
-) -> int | None:
-    """Guess the slice axis as the axis whose matrix size or voxel size differs from the other two.
+def _infer_slice_axis(
+    shape3: tuple[int, int, int],
+    zooms3: tuple[float, float, float],
+    pe_axis: int | None,
+    n_timed_slices: int | None,
+) -> tuple[int, str]:
+    """Work out an undeclared slice axis; return it with its SliceAxisSource.
 
-    In-plane matrices and voxels are usually square, so the odd axis is the slice or partition
-    axis. Returns None when neither gives a hint or when the two hints disagree.
+    Evidence, strongest first:
+
+    1. The phase-encoding axis lies in the slice plane, so it is never the slice axis.
+    2. ``n_timed_slices``, the length of SliceTiming, is the number of slices acquired. When one
+       axis has that many, the sidecar names it ("bids_slice_timing"). The list cannot decide when
+       an axis is just short of it, or when the odd axis is the usual slice axis 2 and is short of
+       it: lost slices look like that, and following the list would hide them.
+    3. In-plane matrices and voxels are usually square, so the axis whose matrix or voxel size
+       differs from the other two is the slice axis, unless the two hints disagree
+       ("inferred_geometry").
+    4. The last axis that is still possible ("default").
     """
+    allowed = [ax for ax in range(3) if ax != pe_axis]
     by_shape = _odd_one_out((float(shape3[0]), float(shape3[1]), float(shape3[2])), 0.0)
     by_zoom = _odd_one_out(zooms3, 1e-3)
-    if by_shape is not None and by_zoom is not None and by_shape != by_zoom:
-        return None
-    return by_shape if by_shape is not None else by_zoom
+    hints = {ax for ax in (by_shape, by_zoom) if ax in allowed}
+    geometry = hints.pop() if len(hints) == 1 else None
+
+    timed: list[int] = []
+    if n_timed_slices:
+        missing = {ax: n_timed_slices - shape3[ax] for ax in allowed}
+        slices_lost = any(0 < m <= 0.1 * n_timed_slices for m in missing.values())
+        slices_lost |= geometry == 2 and missing[2] > 0
+        if not slices_lost:
+            timed = [ax for ax in allowed if missing[ax] == 0]
+    if len(timed) == 1:
+        return timed[0], "bids_slice_timing"
+    if geometry is not None and (not timed or geometry in timed):
+        return geometry, "inferred_geometry"
+    return (timed or allowed)[-1], "default"
 
 
 def _nifti_spatial_unit_scale_mm(img: Any) -> float:
@@ -742,7 +797,7 @@ def load_nifti(
                         elif pe_dcm_dir.startswith("COL") and float(c_dots[c_cand]) >= 0.90:
                             dcm_pe_axis = c_cand
 
-    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > geometry inference > axis 2
+    # Resolve slice axis: profile > BIDS SliceEncodingDirection > DICOM IOP projection > NIfTI dim_info > inference
     freq_dim, phase_dim, slice_dim = img.header.get_dim_info()
     acq_type = str(metadata.get("MRAcquisitionType") or "").strip().upper()
     slice_axis = _parse_axis_spec(slice_axis_spec)
@@ -767,20 +822,26 @@ def load_nifti(
         zooms3 = tuple(float(z) for z in img.header.get_zooms()[:3])
         undeclared = "NIfTI slice_axis not declared in dim_info, BIDS sidecar, or profile; "
         confirm = "Set geometry.slice_axis in the profile to confirm."
-        slice_axis = _infer_slice_axis_from_geometry(shape3, zooms3)
-        if slice_axis is not None:
-            slice_axis_source = "inferred_geometry"
+        pe_declared = _profile_native_axis(pe_axis_spec)
+        if pe_declared is None:
+            pe_declared = _parse_bids_axis(metadata.get("PhaseEncodingDirection"))
+        if pe_declared is None:
+            pe_declared = dcm_pe_axis
+        timing = metadata.get("SliceTiming")
+        n_timed = len(timing) if isinstance(timing, list) else None
+        slice_axis, slice_axis_source = _infer_slice_axis(shape3, zooms3, pe_declared, n_timed)
+        evidence = f"matrix {list(shape3)}, voxel size {[round(z, 4) for z in zooms3]} mm"
+        if pe_declared is not None:
+            evidence += f", phase-encoding axis {pe_declared}"
+        if n_timed is not None:
+            evidence += f", SliceTiming length {n_timed}"
+        if slice_axis_source == "default":
             warnings_list.append(
-                f"{undeclared}inferred axis {slice_axis} from matrix {list(shape3)} "
-                f"and voxel size {[round(z, 4) for z in zooms3]} mm. {confirm}"
+                f"{undeclared}{evidence} do not settle it, defaulting to axis {slice_axis}. "
+                f"Slice-integrity checks miss defects along other axes. {confirm}"
             )
         else:
-            slice_axis = 2
-            slice_axis_source = "default"
-            warnings_list.append(
-                f"{undeclared}matrix {list(shape3)} and voxel size {[round(z, 4) for z in zooms3]} mm "
-                f"give no hint, defaulting to axis 2. Slice-integrity checks miss defects along other axes. {confirm}"
-            )
+            warnings_list.append(f"{undeclared}inferred axis {slice_axis} from {evidence}. {confirm}")
 
     # Resolve PE axis: profile > BIDS PhaseEncodingDirection > DICOM IOP+InPlanePE > NIfTI dim_info
     pe_detected = _parse_bids_axis(metadata.get("PhaseEncodingDirection"))
@@ -821,6 +882,7 @@ def load_nifti(
             raise InputLoadError(f"Invalid numeric values in bval file {bval_file}: {exc}") from exc
         if not bvals or not all(math.isfinite(b) for b in bvals):
             raise InputLoadError(f"Non-finite or empty values in bval file {bval_file}")
+        _reject_negative_bvals(bvals, f"bval file {bval_file}")
         if data.ndim == 4 and len(bvals) != data.shape[3]:
             raise InputLoadError(
                 f"bval count ({len(bvals)}) in {bval_file.name} does not match 4th volume dimension ({data.shape[3]})."
@@ -849,6 +911,11 @@ def load_nifti(
     else:
         slice_spacing = sc_spacing if (sc_spacing is not None and sc_spacing > 0) else z_slice_valid
     slice_thickness = sc_thickness if (sc_thickness is not None and sc_thickness > 0) else z_slice_valid
+    slice_axis_fields = {"num_slices", "coverage_mm"}
+    if slice_spacing != sc_spacing:
+        slice_axis_fields.add("slice_spacing_mm")
+    if slice_thickness != sc_thickness:
+        slice_axis_fields.add("slice_thickness_mm")
     n_slices = int(data.shape[slice_axis])
     coverage_mm = (
         (n_slices - 1) * slice_spacing + slice_thickness
@@ -901,6 +968,7 @@ def load_nifti(
         spatial_affine_singular=spatial_affine_singular,
         spatial_affine_scale_mismatch=spatial_affine_scale_mismatch,
         sidecar_sources=sidecar_sources,
+        slice_axis_fields=frozenset(slice_axis_fields),
     )
 
 
@@ -1059,19 +1127,42 @@ def _parse_iop(
     )
 
 
-def _looks_like_dicom(path: Path) -> bool:
-    """True when a file that pydicom cannot parse was still meant to be DICOM."""
-    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
-        return True
+def _name_shape(path: Path) -> str:
+    """File name with every run of digits replaced by "#": slice_0031 and slice_0032 are both slice_#."""
+    return re.sub(r"\d+", "#", path.name.lower())
+
+
+def _belongs_to_series(path: Path, readable: list[Path]) -> bool:
+    """Decide whether a file that pydicom cannot parse is a damaged part of the DICOM input.
+
+    It is when any of these holds:
+
+    - The content starts like a DICOM file: a 128-byte preamble, then "DICM" or, in a file cut off
+      there, the first letters of it.
+    - The name ends in a DICOM extension (``DICOM_FILE_SUFFIXES``).
+    - The name equals the name of a readable DICOM file apart from its digits. This also covers
+      files without an extension and files with unusable content.
+    - The file is empty or a stub of at most 132 zero bytes (a cut-off preamble), its extension,
+      or lack of one, is that of a readable DICOM file, and its name contains a digit, as names of
+      exported images do.
+
+    Anything else, such as a README or notes, empty or not, is not part of the series.
+    """
     try:
         with path.open("rb") as f:
             head = f.read(133)
     except OSError:
-        return False
-    if head[128:132] == b"DICM":
+        head = None  # exists but cannot be read, so only the name can tell
+    if head is not None and len(head) > 128 and b"DICM".startswith(head[128:132]):
         return True
-    # Cut off inside the 128-byte preamble, which is conventionally all zeros.
-    return len(head) <= 132 and not any(head)
+    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
+        return True
+    shape = _name_shape(path)
+    shapes = {_name_shape(p) for p in readable}
+    if shape in shapes:
+        return True
+    is_stub = head is not None and len(head) <= 132 and not any(head)
+    return is_stub and "#" in shape and Path(shape).suffix in {Path(s).suffix for s in shapes}
 
 
 def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
@@ -1083,24 +1174,26 @@ def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
 
 
 def _collect_dicom_files(input_path: Path) -> tuple[list[Path], list[Path]]:
-    """Return (parseable DICOM files, files that look like DICOM but cannot be parsed)."""
+    """Return (parseable DICOM files, files of the same input that cannot be parsed).
+
+    ``_belongs_to_series`` states which unparseable files count; the rest are ignored.
+    """
     if input_path.is_file():
         return [input_path], []
     if not input_path.is_dir():
         raise InputLoadError(f"Input path not found: {input_path}")
     candidates = sorted(p for p in input_path.rglob("*") if p.is_file() and not p.name.startswith("."))
     dicom_files: list[Path] = []
-    unreadable: list[Path] = []
+    unparseable: list[Path] = []
     for cand in candidates:
         try:
             pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)
             dicom_files.append(cand)
         except Exception:
-            if _looks_like_dicom(cand):
-                unreadable.append(cand)
+            unparseable.append(cand)
     if not dicom_files:
         raise InputLoadError(f"No readable DICOM files found in {input_path}")
-    return dicom_files, unreadable
+    return dicom_files, [p for p in unparseable if _belongs_to_series(p, dicom_files)]
 
 
 def _parse_pe_direction_dicom(val: Any) -> int | None:
@@ -2401,7 +2494,7 @@ def load_dicom(
     if unreadable_names:
         shown = ", ".join(unreadable_names[:3]) + (", ..." if len(unreadable_names) > 3 else "")
         warnings_list.append(
-            f"{len(unreadable_names)} file(s) in the DICOM input look like DICOM but could not be read "
+            f"{len(unreadable_names)} file(s) of the DICOM input could not be read "
             f"({shown}); the series may be incomplete."
         )
 
@@ -2536,6 +2629,7 @@ def load_dicom(
         g_bvals = [group_bvals.get(gk) for gk in sorted_group_keys]
         if all(b is not None for b in g_bvals):
             bvals_out = [float(b) for b in g_bvals]
+            _reject_negative_bvals(bvals_out, "DICOM DiffusionBValue")
         if all(e is not None for e in g_echoes_sel) and len({round(float(e), 4) for e in g_echoes_sel}) > 1:
             echo_times_out = [float(e) for e in g_echoes_sel]
             echo_group_ids_out = [round(float(e), 4) for e in g_echoes_sel]

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Baselines must be recalibrated, because a baseline is bound to the algorithm version.
+
+- `slice_discontinuity` finds a partly lost slice or slab again when it lies next to a defacing cut or to air that was set to zero. Zeros at least 4 slices deep that reach the first or last slice still count as a cut.
+- `blank_slice` gives the same answer whichever way the slices are ordered.
+- An undeclared NIfTI slice axis is never the phase-encoding axis, and a `SliceTiming` list whose length fits one axis names it (`bids_slice_timing`).
+- `geometry.slice_axis_fallback: unavailable` also withholds `num_slices`, `coverage_mm`, and a slice spacing or thickness that no sidecar declares.
+- A damaged DICOM file without an extension withholds the `PASS` wherever it was cut off. Empty notes and READMEs in a series directory are ignored.
+- `report.html` says how many findings it does not show.
+- A negative b-value is an input error (exit 3).
+- The package imports on Python 3.10 and 3.11 again.
+
 ## 0.3.0
 
 ProtoQC now lives in its own repository and installs as a Python package. Earlier versions shipped only inside the Neurodesk container recipe.

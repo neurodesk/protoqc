@@ -107,7 +107,7 @@ checks:
   zipper_line: {severity: info}      # report it, but keep it out of the verdict
 ```
 
-**Slice axis.** DICOM slices are always axis 2. A NIfTI file may declare its slice axis in `dim_info` or in its BIDS sidecar. When nothing declares it, ProtoQC infers it from the matrix and voxel sizes, or uses axis 2. Both are guesses, and the report says so. Set `geometry.slice_axis` to remove the guess. Set `geometry.slice_axis_fallback: unavailable` to make the slice checks `UNAVAILABLE` instead of running on a guess. The default, `guess`, runs them.
+**Slice axis.** DICOM slices are always axis 2. A NIfTI file may declare its slice axis in `dim_info` or in its BIDS sidecar. When nothing declares it, ProtoQC rules out the phase-encoding axis and takes the one axis with as many slices as `SliceTiming` lists. If that does not settle it, ProtoQC infers the axis from the matrix and voxel sizes, or uses the last axis that is still possible. Those two are guesses, and the report says so. Set `geometry.slice_axis` to remove the guess. Set `geometry.slice_axis_fallback: unavailable` to make the slice checks, and acquisition rules such as `num_slices` that depend on the slice axis, `UNAVAILABLE` instead of running on a guess. The default, `guess`, runs them.
 
 **NIfTI and DICOM.** Write a separate profile for each. Their array axes can be ordered differently.
 

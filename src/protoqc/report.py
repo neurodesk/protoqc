@@ -188,7 +188,9 @@ def _volume_finding_targets(report: QCReport) -> list[tuple[tuple[int, int], dic
     return sorted(targets.items())
 
 
-def _render_thumbnail_png(slice_2d: np.ndarray, lo: float, hi: float, rows: set[int], cols: set[int]) -> bytes:
+def _render_thumbnail_png(
+    slice_2d: np.ndarray, lo: float, hi: float, rows: set[int], cols: set[int]
+) -> tuple[bytes, int]:
     """One slice with flagged rows and columns ticked in the margin, never over the image."""
     h, w = slice_2d.shape
     m = max(4, max(h, w) // 16)
@@ -204,7 +206,7 @@ def _render_thumbnail_png(slice_2d: np.ndarray, lo: float, hi: float, rows: set[
         if 0 <= col < w:
             canvas[: m - 1, m + col] = _FLAG_RGB
             canvas[m + h + 1 :, m + col] = _FLAG_RGB
-    return _encode_png_rgb(canvas)
+    return _encode_png_rgb(canvas), w + 2 * m
 
 
 def _thumbnails_html(report: QCReport) -> str:
@@ -218,8 +220,7 @@ def _thumbnails_html(report: QCReport) -> str:
         vol_sl = _orient_slice_last(series.data[:, :, :, volume], series.slice_axis)
         if volume not in windows:
             windows[volume] = _display_window(vol_sl)
-        png = _render_thumbnail_png(vol_sl[:, :, z], *windows[volume], target["row"], target["col"])
-        width = vol_sl.shape[1] + 2 * max(4, max(vol_sl.shape[:2]) // 16)
+        png, width = _render_thumbnail_png(vol_sl[:, :, z], *windows[volume], target["row"], target["col"])
         marks = [f"{kind} {', '.join(str(i) for i in sorted(target[kind]))}" for kind in ("row", "col") if target[kind]]
         caption = "; ".join([f"volume {volume}, slice {z}", ", ".join(target["checks"]), *marks, *target["notes"]])
         figures.append(

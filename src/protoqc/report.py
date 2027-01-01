@@ -401,7 +401,8 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
   th {{ background: #f1f5f9; }}
   pre {{ white-space: pre-wrap; max-width: 480px; font-size: 11px; margin: 4px 0; }}
   .charts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }}
-  .chart {{ border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px; }}
+  .chart {{ border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px; min-width: 0; }}
+  .chart svg {{ max-width: 100%; height: auto; }}
   .muted {{ color: #64748b; }}
   img.mosaic {{ max-width: 100%; image-rendering: pixelated; border: 1px solid #cbd5e1; border-radius: 4px; }}
   .warnings {{ background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; padding: 8px 14px; margin: 10px 0; }}

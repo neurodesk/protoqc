@@ -465,6 +465,43 @@ def test_4d_findings_get_a_thumbnail_of_the_flagged_volume(tmp_path: Path) -> No
     assert 'src="http' not in page
 
 
+def _scan_with_zippers(tmp_path: Path, n_volumes: int, slices: list[int]) -> Path:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), seed=3)
+    vol, aff, meta, _ = apply_injections(vol, aff, meta, [f"zipper:{z}:12" for z in slices])
+    if n_volumes > 1:
+        vol = np.stack([vol] * n_volumes, axis=3)
+    return write_phantom_nifti(vol, aff, meta, tmp_path / "zip.nii.gz")[0]
+
+
+@pytest.mark.parametrize("max_images", [200, 10])
+def test_html_says_how_many_findings_it_leaves_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_images: int
+) -> None:
+    monkeypatch.setattr("protoqc.report._MAX_THUMBNAILS", max_images)
+    report = assess_path(_scan_with_zippers(tmp_path, 30, [10]), preset="epi-bold")
+    zipper = _check(report, "zipper_line")
+    total, listed = zipper["extra"]["total_findings"], len(zipper["findings"])
+    assert total > listed
+    others = [c for c in report.payload["checks"] if c["findings"] and c is not zipper]
+    assert others == []
+
+    page = _html_for(report, tmp_path)
+
+    shown = len(_thumbnails(page))
+    assert shown == min(listed, max_images)
+    assert f"{total - shown} more finding(s) not shown." in _visible_text(page)
+    assert f"{listed} of {total} finding(s) listed" in _visible_text(page)
+
+
+def test_html_says_when_a_3d_check_lists_only_some_findings(tmp_path: Path) -> None:
+    report = assess_path(_scan_with_zippers(tmp_path, 1, list(range(3, 33))), preset="t1w-3d")
+    zipper = _check(report, "zipper_line")
+    total, listed = zipper["extra"]["total_findings"], len(zipper["findings"])
+    assert total > listed
+
+    assert f"{listed} of {total} finding(s) listed" in _visible_text(_html_for(report, tmp_path))
+
+
 # ---------------------------------------------------------------------------
 # CLI text
 # ---------------------------------------------------------------------------

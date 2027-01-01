@@ -27,6 +27,9 @@ REPORT_SCHEMA_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
 TOOL_VERSION = "0.2.0"
 
+# Checks that compare against a calibrated baseline when their mode is 'auto' or 'baseline'.
+BASELINE_CHECKS: tuple[str, ...] = ("local_noise", "local_blur", "local_signal_void", "local_gibbs")
+
 RECOGNIZED_BASELINE_METRICS: frozenset[str] = frozenset(
     {
         "log_noise_proxy",
@@ -691,7 +694,7 @@ def assess(
         any_base_mode = any(
             profile["checks"][cname].get("enabled", False)
             and profile["checks"][cname].get("mode") in ("auto", "baseline")
-            for cname in ("local_noise", "local_blur", "local_signal_void", "local_gibbs")
+            for cname in BASELINE_CHECKS
             if cname in profile["checks"]
         )
         if not any_base_mode:

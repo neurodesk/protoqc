@@ -16,6 +16,7 @@ import pytest
 import yaml
 from scipy import ndimage
 
+from protoqc import phantom
 from protoqc.cli import main as cli_main
 from protoqc.engine import assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
@@ -378,3 +379,42 @@ def test_cli_names_the_flagged_line_and_counts_every_status(
 
     assert cli_main(["show", str(out)]) == 0
     assert re.search(rf"\({counts}\)", capsys.readouterr().out)
+
+
+def _help_text(command: str, capsys: pytest.CaptureFixture[str]) -> str:
+    with pytest.raises(SystemExit) as stop:
+        cli_main([command, "--help"])
+    assert stop.value.code == 0
+    return capsys.readouterr().out
+
+
+def test_phantom_help_lists_the_registered_injections(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        phantom.INJECTIONS, "made-up", phantom.Injection("made-up[:N]", "only in this test", None)
+    )
+
+    text = _help_text("phantom", capsys)
+
+    assert "made-up[:N]" in text
+    for injection in phantom.INJECTIONS.values():
+        assert injection.usage in text
+    assert "temporal-drop[:T[:Z[:FACTOR]]]" in text
+
+
+def test_every_registered_injection_applies() -> None:
+    vol, aff, meta = generate_phantom(shape=(48, 48, 32), n_volumes=5, seed=1)
+    for kind in phantom.INJECTIONS:
+        truth = apply_injections(vol, aff, meta, [kind])[3]
+        assert [entry["kind"] for entry in truth["injections"]] == [kind]
+
+
+def test_run_and_calibrate_help(capsys: pytest.CaptureFixture[str]) -> None:
+    run = " ".join(_help_text("run", capsys).split())
+    assert "default preset is generic-3d" in run
+    for line in ("0 PASS", "1 FAIL", "2 UNAVAILABLE with --strict-evidence", "3 usage"):
+        assert line in run
+
+    calibrate = " ".join(_help_text("calibrate", capsys).split())
+    assert "local_noise, local_blur, local_signal_void, local_gibbs" in calibrate

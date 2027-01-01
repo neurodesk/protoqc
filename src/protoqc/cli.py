@@ -12,10 +12,24 @@ from typing import Sequence
 import yaml
 
 from .calibrate import calibrate_protocol, load_baseline
-from .engine import METRIC_CATALOG, TOOL_VERSION, assess, assess_path, exit_code_for_report
+from .engine import (
+    BASELINE_CHECKS,
+    METRIC_CATALOG,
+    TOOL_VERSION,
+    assess,
+    assess_path,
+    exit_code_for_report,
+)
 from .io_loader import GUESSED_SLICE_AXIS_SOURCES, InputLoadError, load_series
-from .phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
+from .phantom import (
+    INJECTIONS,
+    apply_injections,
+    generate_phantom,
+    write_phantom_dicom,
+    write_phantom_nifti,
+)
 from .profile import (
+    DEFAULT_PRESET,
     PRESET_NAMES,
     ProfileValidationError,
     get_preset,
@@ -349,6 +363,29 @@ def _cmd_selftest(_args: argparse.Namespace) -> int:
     return 0
 
 
+_RUN_EPILOG = f"""\
+Without --profile or --preset, the default preset is {DEFAULT_PRESET}.
+
+exit codes:
+  0  PASS, or WARN without --fail-on-warn
+  1  FAIL, UNAVAILABLE, or WARN with --fail-on-warn
+  2  UNAVAILABLE with --strict-evidence
+  3  usage, profile or input error
+"""
+
+_CALIBRATE_EPILOG = f"""\
+A baseline affects only these checks, and only where their mode is 'auto' or 'baseline':
+  {", ".join(BASELINE_CHECKS)}
+Every other check behaves the same with or without --baseline.
+"""
+
+
+def _phantom_epilog() -> str:
+    width = max(len(i.usage) for i in INJECTIONS.values())
+    lines = [f"  {i.usage:{width}s}  {i.help}" for i in INJECTIONS.values()]
+    return "\n".join(["--inject specs (indices start at 0; Z defaults to the middle slice):", *lines])
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _ProtoQCArgumentParser(
         prog="protoqc",
@@ -358,7 +395,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # run
-    pr = sub.add_parser("run", help="Run deterministic QC on a NIfTI file or DICOM directory.")
+    pr = sub.add_parser(
+        "run",
+        help="Run deterministic QC on a NIfTI file or DICOM directory.",
+        epilog=_RUN_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     pr.add_argument("input", help="Path to .nii/.nii.gz file or DICOM directory/file.")
     pr.add_argument("--profile", help="Path to YAML/JSON protocol profile.")
     pr.add_argument("--preset", choices=PRESET_NAMES, help="Built-in protocol preset name.")
@@ -383,7 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
     psh.set_defaults(func=_cmd_show)
 
     # calibrate
-    pc = sub.add_parser("calibrate", help="Fit a deterministic baseline from verified good reference scans.")
+    pc = sub.add_parser(
+        "calibrate",
+        help="Fit a deterministic baseline from verified good reference scans.",
+        epilog=_CALIBRATE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     pc.add_argument("inputs", nargs="+", help="Reference NIfTI files or DICOM directories.")
     pc.add_argument("--profile", help="Path to YAML/JSON protocol profile.")
     pc.add_argument("--preset", choices=PRESET_NAMES, help="Built-in protocol preset name.")
@@ -435,7 +482,12 @@ def build_parser() -> argparse.ArgumentParser:
     pd.set_defaults(func=_cmd_dump_preset)
 
     # phantom
-    pph = sub.add_parser("phantom", help="Generate a deterministic synthetic MRI phantom with optional defect injections.")
+    pph = sub.add_parser(
+        "phantom",
+        help="Generate a deterministic synthetic MRI phantom with optional defect injections.",
+        epilog=_phantom_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     pph.add_argument("--contrast", default="t1w", choices=("t1w", "t2w", "epi"))
     pph.add_argument("--shape", default="64,64,40", help="Volume shape nx,ny,nz.")
     pph.add_argument("--voxel", default="1.5,1.5,1.5", help="Voxel size dx,dy,dz in mm.")
@@ -446,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     pph.add_argument("--enhanced-dicom", action="store_true", help="Write Enhanced MR multi-frame DICOM.")
     pph.add_argument("--oblique", action="store_true", help="Use oblique slice orientation for DICOM.")
     pph.add_argument("--shuffle-instances", action="store_true", help="Shuffle DICOM InstanceNumbers.")
-    pph.add_argument("--inject", action="append", default=[], help="Defect injection spec (repeatable).")
+    pph.add_argument("--inject", action="append", default=[], help="Defect injection spec, repeatable (see the list below).")
     pph.add_argument("--out", required=True, help="Output .nii.gz path or DICOM directory.")
     pph.set_defaults(func=_cmd_phantom)
 

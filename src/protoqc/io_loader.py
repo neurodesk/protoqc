@@ -2507,8 +2507,11 @@ def load_dicom(
         slice_axis = 2
     elif slice_axis != 2:
         raise InputLoadError(
-            f"DICOM series slices are stacked along native axis 2; geometry.slice_axis={slice_axis_spec!r} "
-            "is incompatible with DICOM input (use 'auto', '2', or 'k')."
+            f"geometry.slice_axis (or --slice-axis) {slice_axis_spec!r} is incompatible with DICOM input: "
+            "DICOM slices are always stacked along native axis 2, and axis 0 or 1 describes a NIfTI array. "
+            "For DICOM, draft the profile from the series itself, without --slice-axis: "
+            "protoqc init-profile <dicom_dir> --out study.yaml. Do not reuse a profile drafted from NIfTI, "
+            "because its matrix_shape and voxel_size_mm follow the NIfTI axis order."
         )
     pe_inplane, pe_native = _resolve_pe_axis_inplane(pe_axis_spec, pe_detected, slice_axis)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from protoqc.cli import main as cli_main
 from protoqc.engine import assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
 from protoqc.phantom import generate_phantom, write_phantom_dicom, write_phantom_nifti
@@ -135,3 +136,23 @@ def test_non_dicom_clutter_in_a_series_directory_is_ignored(tmp_path: Path) -> N
 
 def _check(report, check_id: str) -> dict:
     return next(c for c in report.payload["checks"] if c["id"] == check_id)
+
+
+def test_nifti_slice_axis_on_dicom_input_says_what_to_do(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    series_dir = _dicom_series(tmp_path)
+    prof = tmp_path / "study.yaml"
+    prof.write_text(
+        yaml.safe_dump({"profile_version": 1, "name": "study", "geometry": {"slice_axis": "0"}})
+    )
+
+    assert cli_main(["run", str(series_dir), "--profile", str(prof), "--out", str(tmp_path / "out")]) == 3
+    err = capsys.readouterr().err
+    assert "protoqc init-profile <dicom_dir>" in err
+    assert "without --slice-axis" in err
+
+    # The advice works.
+    drafted = tmp_path / "drafted.yaml"
+    assert cli_main(["init-profile", str(series_dir), "--out", str(drafted)]) == 0
+    assert cli_main(["run", str(series_dir), "--profile", str(drafted), "--out", str(tmp_path / "ok")]) == 0

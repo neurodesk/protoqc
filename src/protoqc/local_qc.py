@@ -639,6 +639,105 @@ def _use_baseline(mode: str, baseline: dict[str, Any] | None) -> bool:
     return mode in ("auto", "baseline")
 
 
+_ZIPPER_MIN_AMPLITUDE = 0.04
+_ZIPPER_MIN_END_AIR_PX = 4
+
+
+def _line_spans_field_of_view(excess: np.ndarray, line_air: np.ndarray) -> bool:
+    """True when a line keeps its strength from one image edge to the other.
+
+    RF interference enters at one frequency for the whole readout, so its line crosses the full
+    field of view at a near-constant amplitude. Ghosts of moving eyes, and the nose between the
+    orbits, also give a narrow row of bright air, but on one side of the head only and fading
+    with distance from it.
+    """
+    air_idx = np.flatnonzero(line_air)
+    mid = 0.5 * line_air.shape[0]
+    if min(np.count_nonzero(air_idx < mid), np.count_nonzero(air_idx >= mid)) < _ZIPPER_MIN_END_AIR_PX:
+        return False
+    signed = excess[air_idx]
+    overall = float(np.median(signed))
+    quarters = [float(np.median(part)) for part in np.array_split(signed, 4)]
+    return min(quarters) >= 0.5 * overall if overall > 0.0 else max(quarters) <= 0.5 * overall
+
+
+def _local_nbr_median(prof: np.ndarray, elig: np.ndarray, idx: int) -> float:
+    nbrs = [
+        float(prof[j])
+        for j in (idx + off for off in (-5, -4, -3, -2, 2, 3, 4, 5))
+        if 0 <= j < prof.shape[0] and elig[j] and np.isfinite(prof[j])
+    ]
+    return float(np.median(nbrs)) if len(nbrs) >= 2 else float("nan")
+
+
+def _find_zipper_columns(
+    img: np.ndarray,
+    air: np.ndarray,
+    zero_frac: np.ndarray,
+    *,
+    min_air_px: int,
+    min_cov: float,
+    min_ratio: float,
+    warn_z: float,
+) -> list[dict[str, Any]]:
+    """Find 1-pixel-wide lines running along axis 0 of ``img``, measured in background ``air`` only.
+
+    A line needs a consistent single-sign 1-pixel extremum, so smooth slopes and alternating
+    border/reslicing noise never masquerade as narrow RF zippers.
+    """
+    diff_l = img[:, 1:-1] - img[:, :-2]
+    diff_r = img[:, 1:-1] - img[:, 2:]
+    excess = 0.5 * (diff_l + diff_r)
+    d2 = np.abs(excess)
+    line_air = air[:, 1:-1] & air[:, :-2] & air[:, 2:]
+    if np.count_nonzero(line_air) < 64:
+        return []
+    n_air = np.sum(line_air, axis=0)
+    elig = (n_air >= min_air_px) & (zero_frac[1:-1] <= 0.25)
+    if int(np.count_nonzero(elig)) < 7:
+        return []
+    base_px = max(float(np.median(d2[line_air])), 0.002)
+    strong = line_air & (d2 > (2.5 * base_px))
+    strong_pos = strong & (diff_l > 0.0) & (diff_r > 0.0)
+    strong_neg = strong & (diff_l < 0.0) & (diff_r < 0.0)
+    pos_cov = np.where(elig, np.sum(strong_pos, axis=0) / np.maximum(n_air, 1), 0.0)
+    neg_cov = np.where(elig, np.sum(strong_neg, axis=0) / np.maximum(n_air, 1), 0.0)
+    cov = np.maximum(pos_cov, neg_cov)
+    # 2-pixel image borders are where recon/padding edges sit
+    interior = np.zeros_like(elig)
+    interior[1:-1] = True
+    candidates = np.flatnonzero(elig & interior & (cov >= min_cov))
+    if candidates.size == 0:
+        return []
+    prof = np.full(d2.shape[1], np.nan, dtype=np.float64)
+    for i in np.flatnonzero(elig):
+        prof[i] = float(np.median(d2[line_air[:, i], i]))
+    med, sig = _robust_med_sigma(prof[elig], floor=max(0.20 * base_px, 0.002))
+    out: list[dict[str, Any]] = []
+    for i in candidates:
+        val = float(prof[i])
+        if val < _ZIPPER_MIN_AMPLITUDE:
+            continue
+        ratio = float(val / max(med, 0.002))
+        loc_med = _local_nbr_median(prof, elig, int(i))
+        loc_ratio = float(val / max(loc_med, 0.005)) if np.isfinite(loc_med) else ratio
+        z = float((val - med) / max(sig, base_px / math.sqrt(max(float(n_air[i]), 4.0))))
+        if ratio < min_ratio or loc_ratio < min_ratio or z < warn_z:
+            continue
+        if not _line_spans_field_of_view(excess[:, i], line_air[:, i]):
+            continue
+        out.append(
+            {
+                "index": int(i + 1),
+                "z_score": round(z, 3),
+                "excess_ratio": round(ratio, 3),
+                "local_ratio": round(loc_ratio, 3),
+                "line_coverage": round(float(cov[i]), 3),
+            }
+        )
+    return out
+
+
 def assess_local_quality(
     series: LoadedSeries,
     masks: dict[str, Any],
@@ -2271,16 +2370,6 @@ def assess_local_quality(
             if profile["geometry"].get("defaced", False):
                 bg_zip_sl[:, :, z] &= (vol_sl[:, :, z] != 0.0) | bg_sl[:, :, z]
 
-        def _local_nbr_median(prof: np.ndarray, elig: np.ndarray, idx: int) -> float:
-            n_len = prof.shape[0]
-            nbrs: list[float] = []
-            for off in (-5, -4, -3, -2, 2, 3, 4, 5):
-                j = idx + off
-                if 0 <= j < n_len and elig[j] and np.isfinite(prof[j]):
-                    nbrs.append(float(prof[j]))
-            return float(np.median(nbrs)) if len(nbrs) >= 2 else float("nan")
-
-        min_zip_amp = 0.04
         for t in range(n_vols):
             vt_sl = data_sl[:, :, :, t] if data_sl.ndim == 4 else vol_sl
             for z in range(nz):
@@ -2306,125 +2395,28 @@ def assess_local_quality(
                     nz_safe = ~ndimage.binary_dilation(zero_pad, iterations=3) if np.any(zero_pad) else np.ones_like(zero_px, dtype=bool)
                 else:
                     nz_safe = np.ones_like(zero_px, dtype=bool)
-                col_zero_frac = np.mean(zero_px, axis=0)
-                row_zero_frac = np.mean(zero_px, axis=1)
-
-                # Column zippers evaluated ONLY on non-zero interior air pixels; require a
-                # consistent single-sign 1-pixel extremum so smooth slopes and alternating
-                # border/reslicing noise never masquerade as narrow RF zippers.
-                diff_cl = sl[:, 1:-1] - sl[:, :-2]
-                diff_cr = sl[:, 1:-1] - sl[:, 2:]
-                d2_col = np.abs(0.5 * (diff_cl + diff_cr))
-                pos_peak_col = (diff_cl > 0.0) & (diff_cr > 0.0)
-                neg_peak_col = (diff_cl < 0.0) & (diff_cr < 0.0)
-                bg_col = (
-                    bg2[:, 1:-1]
-                    & bg2[:, :-2]
-                    & bg2[:, 2:]
-                    & nz_safe[:, 1:-1]
-                    & nz_safe[:, :-2]
-                    & nz_safe[:, 2:]
-                )
-                if np.count_nonzero(bg_col) >= 64:
-                    n_col_air = np.sum(bg_col, axis=0)
-                    elig_c = (n_col_air >= min_air_px) & (col_zero_frac[1:-1] <= 0.25)
-                    if int(np.count_nonzero(elig_c)) >= 7:
-                        base_col_px = max(float(np.median(d2_col[bg_col])), 0.002)
-                        strong_c = bg_col & (d2_col > (2.5 * base_col_px))
-                        col_pos_cov = np.where(elig_c, np.sum(strong_c & pos_peak_col, axis=0) / np.maximum(n_col_air, 1), 0.0)
-                        col_neg_cov = np.where(elig_c, np.sum(strong_c & neg_peak_col, axis=0) / np.maximum(n_col_air, 1), 0.0)
-                        col_cov = np.maximum(col_pos_cov, col_neg_cov)
-                        if bool(np.any(col_cov >= min_cov)):
-                            col_prof = np.full(d2_col.shape[1], np.nan, dtype=np.float64)
-                            for c_idx in np.flatnonzero(elig_c):
-                                col_prof[c_idx] = float(np.median(d2_col[bg_col[:, c_idx], c_idx]))
-                            med_c, sig_c = _robust_med_sigma(
-                                col_prof[elig_c], floor=max(0.20 * base_col_px, 0.002)
-                            )
-                            for c_idx in np.flatnonzero(elig_c & (col_cov >= min_cov)):
-                                # Exclude 2-pixel image borders where recon/padding edges sit
-                                if c_idx < 1 or c_idx >= d2_col.shape[1] - 1:
-                                    continue
-                                val_c = float(col_prof[c_idx])
-                                if val_c < min_zip_amp:
-                                    continue
-                                ratio = float(val_c / max(med_c, 0.002))
-                                loc_med = _local_nbr_median(col_prof, elig_c, int(c_idx))
-                                loc_ratio = float(val_c / max(loc_med, 0.005)) if np.isfinite(loc_med) else ratio
-                                eff_sig_c = max(sig_c, base_col_px / math.sqrt(max(float(n_col_air[c_idx]), 4.0)))
-                                zv = float((val_c - med_c) / eff_sig_c)
-                                cov = float(col_cov[c_idx])
-                                if ratio >= min_ratio and loc_ratio >= min_ratio and zv >= warn_z:
-                                    f_item: dict[str, Any] = {
-                                        "slice": z,
-                                        "axis": "col",
-                                        "index": int(c_idx + 1),
-                                        "z_score": round(zv, 3),
-                                        "excess_ratio": round(ratio, 3),
-                                        "local_ratio": round(loc_ratio, 3),
-                                        "line_coverage": round(cov, 3),
-                                        "level": "fail" if zv >= fail_z else "warn",
-                                    }
-                                    if data_sl.ndim == 4:
-                                        f_item["volume"] = t
-                                    zip_findings.append(f_item)
-
-                # Row zippers evaluated ONLY on non-zero interior air pixels with consistent single-sign extremum
-                diff_ru = sl[1:-1, :] - sl[:-2, :]
-                diff_rd = sl[1:-1, :] - sl[2:, :]
-                d2_row = np.abs(0.5 * (diff_ru + diff_rd))
-                pos_peak_row = (diff_ru > 0.0) & (diff_rd > 0.0)
-                neg_peak_row = (diff_ru < 0.0) & (diff_rd < 0.0)
-                bg_row = (
-                    bg2[1:-1, :]
-                    & bg2[:-2, :]
-                    & bg2[2:, :]
-                    & nz_safe[1:-1, :]
-                    & nz_safe[:-2, :]
-                    & nz_safe[2:, :]
-                )
-                if np.count_nonzero(bg_row) >= 64:
-                    n_row_air = np.sum(bg_row, axis=1)
-                    elig_r = (n_row_air >= min_air_px) & (row_zero_frac[1:-1] <= 0.25)
-                    if int(np.count_nonzero(elig_r)) >= 7:
-                        base_row_px = max(float(np.median(d2_row[bg_row])), 0.002)
-                        strong_r = bg_row & (d2_row > (2.5 * base_row_px))
-                        row_pos_cov = np.where(elig_r, np.sum(strong_r & pos_peak_row, axis=1) / np.maximum(n_row_air, 1), 0.0)
-                        row_neg_cov = np.where(elig_r, np.sum(strong_r & neg_peak_row, axis=1) / np.maximum(n_row_air, 1), 0.0)
-                        row_cov = np.maximum(row_pos_cov, row_neg_cov)
-                        if bool(np.any(row_cov >= min_cov)):
-                            row_prof = np.full(d2_row.shape[0], np.nan, dtype=np.float64)
-                            for r_idx in np.flatnonzero(elig_r):
-                                row_prof[r_idx] = float(np.median(d2_row[r_idx, bg_row[r_idx, :]]))
-                            med_r, sig_r = _robust_med_sigma(
-                                row_prof[elig_r], floor=max(0.20 * base_row_px, 0.002)
-                            )
-                            for r_idx in np.flatnonzero(elig_r & (row_cov >= min_cov)):
-                                if r_idx < 1 or r_idx >= d2_row.shape[0] - 1:
-                                    continue
-                                val_r = float(row_prof[r_idx])
-                                if val_r < min_zip_amp:
-                                    continue
-                                ratio = float(val_r / max(med_r, 0.002))
-                                loc_med = _local_nbr_median(row_prof, elig_r, int(r_idx))
-                                loc_ratio = float(val_r / max(loc_med, 0.005)) if np.isfinite(loc_med) else ratio
-                                eff_sig_r = max(sig_r, base_row_px / math.sqrt(max(float(n_row_air[r_idx]), 4.0)))
-                                zv = float((val_r - med_r) / eff_sig_r)
-                                cov = float(row_cov[r_idx])
-                                if ratio >= min_ratio and loc_ratio >= min_ratio and zv >= warn_z:
-                                    f_item = {
-                                        "slice": z,
-                                        "axis": "row",
-                                        "index": int(r_idx + 1),
-                                        "z_score": round(zv, 3),
-                                        "excess_ratio": round(ratio, 3),
-                                        "local_ratio": round(loc_ratio, 3),
-                                        "line_coverage": round(cov, 3),
-                                        "level": "fail" if zv >= fail_z else "warn",
-                                    }
-                                    if data_sl.ndim == 4:
-                                        f_item["volume"] = t
-                                    zip_findings.append(f_item)
+                for axis, line_img, line_air, line_safe, line_zero in (
+                    ("col", sl, bg2, nz_safe, zero_px),
+                    ("row", sl.T, bg2.T, nz_safe.T, zero_px.T),
+                ):
+                    for item in _find_zipper_columns(
+                        line_img,
+                        line_air & line_safe,
+                        np.mean(line_zero, axis=0),
+                        min_air_px=min_air_px,
+                        min_cov=min_cov,
+                        min_ratio=min_ratio,
+                        warn_z=warn_z,
+                    ):
+                        zip_findings.append(
+                            {
+                                "slice": z,
+                                "axis": axis,
+                                **item,
+                                "level": "fail" if item["z_score"] >= fail_z else "warn",
+                                **({"volume": t} if data_sl.ndim == 4 else {}),
+                            }
+                        )
 
         zip_findings.sort(key=lambda f: (-f["z_score"], f["slice"], f["index"]))
         if any(f["level"] == "fail" for f in zip_findings):

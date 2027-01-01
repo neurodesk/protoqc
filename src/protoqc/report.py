@@ -599,6 +599,76 @@ def format_report_summary(payload: dict[str, Any], *, verbose: bool = False, max
     return "\n".join(lines)
 
 
+_COUNTED_STATUSES = ("pass", "warn", "fail", "unavailable", "info", "skipped")
+SUMMARY_COLUMNS = (
+    "report",
+    "input",
+    "verdict",
+    "profile",
+    "slice_axis",
+    "slice_axis_source",
+    *_COUNTED_STATUSES,
+    "non_pass_checks",
+)
+
+
+def _summary_row(path: Path) -> dict[str, Any]:
+    """Read one report.json into a summary row. Raises ValueError or OSError when unreadable."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("tool") != "protoqc":
+        raise ValueError("not a protoqc report")
+    inp, prof, checks = payload.get("input"), payload.get("profile"), payload.get("checks")
+    if not (
+        isinstance(payload.get("verdict"), str)
+        and isinstance(inp, dict)
+        and isinstance(prof, dict)
+        and isinstance(checks, list)
+        and all(isinstance(c, dict) and "id" in c and "status" in c for c in checks)
+    ):
+        raise ValueError("report is missing 'verdict', 'input', 'profile' or 'checks'")
+    statuses = [c["status"] for c in checks]
+    return {
+        "report": str(path),
+        "input": inp.get("source_label"),
+        "verdict": payload["verdict"],
+        "profile": prof.get("name"),
+        "slice_axis": inp.get("slice_axis"),
+        "slice_axis_source": inp.get("slice_axis_source"),
+        **{status: statuses.count(status) for status in _COUNTED_STATUSES},
+        "non_pass_checks": ",".join(str(c["id"]) for c in checks if c["status"] not in ("pass", "skipped")),
+    }
+
+
+def summarize_reports(paths: list[str]) -> tuple[str, list[str]]:
+    """Tabulate report.json files, searching directories recursively.
+
+    Returns the TSV text, one row per report sorted by report path, and one message per
+    path that could not be read.
+    """
+    found: dict[Path, Path] = {}
+    errors: list[str] = []
+    for raw in paths:
+        path = Path(raw)
+        reports = sorted(path.rglob("report.json")) if path.is_dir() else [path] if path.is_file() else []
+        if not reports:
+            errors.append(f"{path}: no report.json found")
+        for report_path in reports:
+            # The same file reached twice keeps the spelling that sorts first.
+            key = report_path.resolve()
+            found[key] = min(found.get(key, report_path), report_path, key=str)
+
+    lines = ["\t".join(SUMMARY_COLUMNS)]
+    for report_path in sorted(found.values(), key=str):
+        try:
+            row = _summary_row(report_path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{report_path}: {exc}")
+            continue
+        cells = ("" if row[c] is None else re.sub(r"[\t\r\n]+", " ", str(row[c])) for c in SUMMARY_COLUMNS)
+        lines.append("\t".join(cells))
+    return "\n".join(lines) + "\n", errors
+
+
 def write_outputs(
     report: QCReport,
     output_dir: str | Path,

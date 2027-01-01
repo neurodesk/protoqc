@@ -418,3 +418,71 @@ def test_run_and_calibrate_help(capsys: pytest.CaptureFixture[str]) -> None:
 
     calibrate = " ".join(_help_text("calibrate", capsys).split())
     assert "local_noise, local_blur, local_signal_void, local_gibbs" in calibrate
+
+
+# ---------------------------------------------------------------------------
+# summarize
+# ---------------------------------------------------------------------------
+def test_summarize_prints_one_sorted_row_per_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), seed=21)
+    clean, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "clean.nii.gz")
+    bad_vol, bad_aff, bad_meta, _ = apply_injections(vol, aff, meta, ["zero-slice:18"])
+    bad, _ = write_phantom_nifti(bad_vol, bad_aff, bad_meta, tmp_path / "bad.nii.gz")
+    root = tmp_path / "qc"
+    for scan, where in ((clean, root / "sub-02" / "anat"), (bad, root / "sub-01")):
+        cli_main(["run", str(scan), "--preset", "t1w-3d", "--out", str(where), "-q"])
+    capsys.readouterr()
+
+    assert cli_main(["summarize", str(root)]) == 0
+    text = capsys.readouterr().out
+    header, first, second = [line.split("\t") for line in text.splitlines()]
+
+    assert header == [
+        "report", "input", "verdict", "profile", "slice_axis", "slice_axis_source",
+        "pass", "warn", "fail", "unavailable", "info", "skipped", "non_pass_checks",
+    ]
+    bad_row, clean_row = dict(zip(header, first)), dict(zip(header, second))
+    assert bad_row["report"] == str(root / "sub-01" / "report.json")
+    assert (bad_row["input"], bad_row["verdict"], bad_row["profile"]) == ("bad.nii.gz", "FAIL", "t1w-3d")
+    assert (bad_row["slice_axis"], bad_row["slice_axis_source"]) == ("2", "bids_sidecar")
+    assert "blank_slice" in bad_row["non_pass_checks"].split(",")
+    assert int(bad_row["fail"]) >= 1
+    assert (clean_row["verdict"], clean_row["fail"], clean_row["non_pass_checks"]) == ("PASS", "0", "")
+
+    # Argument order and overlapping arguments do not change the output.
+    out = tmp_path / "summary.tsv"
+    args = ["summarize", str(root / "sub-02" / "anat" / "report.json"), str(root), "--out", str(out)]
+    assert cli_main(args) == 0
+    assert out.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["not json", "[]", '{"tool": "other"}', '{"tool": "protoqc", "verdict": "PASS", "checks": [1]}'],
+)
+def test_summarize_reports_unreadable_reports_and_exits_3(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str
+) -> None:
+    vol, aff, meta = generate_phantom(shape=(48, 48, 32), seed=22)
+    scan, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "ok.nii.gz")
+    cli_main(["run", str(scan), "--out", str(tmp_path / "qc" / "ok"), "-q"])
+    (tmp_path / "qc" / "broken").mkdir()
+    (tmp_path / "qc" / "broken" / "report.json").write_text(content)
+    capsys.readouterr()
+
+    assert cli_main(["summarize", str(tmp_path / "qc")]) == 3
+    out, err = capsys.readouterr()
+    assert "broken" in err
+    assert len(out.splitlines()) == 2 and "ok.nii.gz" in out
+
+
+def test_summarize_exits_3_when_a_path_has_no_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "empty").mkdir()
+
+    assert cli_main(["summarize", str(tmp_path / "empty")]) == 3
+    assert cli_main(["summarize", str(tmp_path / "nowhere")]) == 3
+    assert "no report.json" in capsys.readouterr().err

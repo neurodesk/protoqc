@@ -36,7 +36,7 @@ from .profile import (
     init_profile_from_series,
     load_profile,
 )
-from .report import format_report_summary, write_outputs
+from .report import format_report_summary, summarize_reports, write_outputs
 
 
 def _default_out_dir(input_path: str | Path) -> Path:
@@ -153,6 +153,24 @@ def _cmd_show(args: argparse.Namespace) -> int:
         return 3
     print(summary)
     return 0
+
+
+def _cmd_summarize(args: argparse.Namespace) -> int:
+    table, errors = summarize_reports(args.paths)
+    for message in errors:
+        print(f"error: {message}", file=sys.stderr)
+    if args.out:
+        try:
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(table, encoding="utf-8")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 3
+        print(f"Wrote {table.count(chr(10)) - 1} report(s) to {out}")
+    else:
+        sys.stdout.write(table)
+    return 3 if errors else 0
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
@@ -423,6 +441,12 @@ def build_parser() -> argparse.ArgumentParser:
     psh = sub.add_parser("show", help="Print a human-readable summary table from an existing protoqc report.")
     psh.add_argument("path", help="Path to a protoqc output directory or report.json file.")
     psh.set_defaults(func=_cmd_show)
+
+    # summarize
+    psu = sub.add_parser("summarize", help="Tabulate many reports as TSV, one row per scan.")
+    psu.add_argument("paths", nargs="+", help="report.json files, or directories to search recursively for them.")
+    psu.add_argument("--out", help="Output TSV file (stdout if omitted).")
+    psu.set_defaults(func=_cmd_summarize)
 
     # calibrate
     pc = sub.add_parser(

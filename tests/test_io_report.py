@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+import html
 import json
+import re
+import struct
+import zlib
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pytest
 import yaml
+from scipy import ndimage
 
 from protoqc.cli import main as cli_main
 from protoqc.engine import assess_path, exit_code_for_report
 from protoqc.io_loader import load_series
-from protoqc.phantom import generate_phantom, write_phantom_dicom, write_phantom_nifti
+from protoqc.phantom import apply_injections, generate_phantom, write_phantom_dicom, write_phantom_nifti
 from protoqc.profile import ProfileValidationError, load_profile
+from protoqc.report import write_outputs
 
 DWI_BVALS = [0.0, 0.0, 1000.0, 1000.0, 1000.0, 1000.0]
 
@@ -221,3 +228,127 @@ def test_slice_axis_fallback_is_validated(tmp_path: Path) -> None:
     with pytest.raises(ProfileValidationError, match="slice_axis_fallback"):
         load_profile(_fallback_profile(tmp_path, slice_axis_fallback="maybe"))
     assert load_profile(preset="t1w-3d")["geometry"]["slice_axis_fallback"] == "guess"
+
+
+# ---------------------------------------------------------------------------
+# HTML report
+# ---------------------------------------------------------------------------
+_DIGITS = {
+    "111101101101111": "0", "010110010010111": "1", "111001111100111": "2", "111001111001111": "3",
+    "101101111001001": "4", "111100111001111": "5", "111100111101111": "6", "111001001001001": "7",
+    "111101111101111": "8", "111101111001111": "9",
+}
+
+
+def _decode_png(raw: bytes) -> np.ndarray:
+    """Decode the unfiltered 8-bit RGB PNGs that protoqc writes."""
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    pos, idat, size = 8, b"", None
+    while pos < len(raw):
+        n, tag = struct.unpack(">I4s", raw[pos : pos + 8])
+        body = raw[pos + 8 : pos + 8 + n]
+        if tag == b"IHDR":
+            size = struct.unpack(">II", body[:8])
+        elif tag == b"IDAT":
+            idat += body
+        pos += 12 + n
+    w, h = size
+    rows = np.frombuffer(zlib.decompress(idat), np.uint8).reshape(h, 1 + 3 * w)
+    assert not rows[:, 0].any()
+    return rows[:, 1:].reshape(h, w, 3)
+
+
+def _read_tile_labels(png: np.ndarray) -> list[int]:
+    """Read the yellow numbers in a mosaic, in reading order."""
+    ink = np.all(png == np.array([255, 220, 0]), axis=-1)
+    assert ink.any(), "mosaic has no tile labels"
+    ys, _ = np.nonzero(ink)
+    scale = (ndimage.find_objects(ndimage.label(ink, structure=np.ones((3, 3)))[0])[0][0].stop - ys.min()) // 5
+    # Join the digits of one number; gaps between tiles are wider than gaps between digits.
+    words, _ = ndimage.label(ndimage.binary_dilation(ink, np.ones((1, 2 * scale + 1))))
+    labels = []
+    for box in sorted(ndimage.find_objects(words), key=lambda b: (b[0].start, b[1].start)):
+        glyphs = ink[box][:, ink[box].any(axis=0).argmax() :]
+        text = ""
+        for x in range(0, glyphs.shape[1], 4 * scale):
+            cell = glyphs[: 5 * scale : scale, x : x + 3 * scale : scale]
+            if cell.any():
+                text += _DIGITS["".join("1" if v else "0" for v in cell.ravel())]
+        labels.append(int(text))
+    return labels
+
+
+def _html_for(report, tmp_path: Path) -> str:
+    return write_outputs(report, tmp_path / "out", write_html=True)["report_html"].read_text(encoding="utf-8")
+
+
+def _thumbnails(html_text: str) -> dict[tuple[int, int], np.ndarray]:
+    found = re.findall(
+        r'<figure data-volume="(\d+)" data-slice="(\d+)">.*?base64,([^"]+)"', html_text, re.S
+    )
+    return {(int(v), int(z)): _decode_png(base64.b64decode(data)) for v, z, data in found}
+
+
+def _visible_text(html_text: str) -> str:
+    without_images = re.sub(r"<(style|svg).*?</\1>", "", html_text, flags=re.S)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", without_images)).split())
+
+
+def test_html_header_shows_what_a_reviewer_needs(tmp_path: Path) -> None:
+    nii = _bare_nifti(tmp_path, (64, 64, 36), sidecar={"RepetitionTime": 2.0})
+    report = assess_path(nii, preset="t1w-3d")
+
+    text = _visible_text(_html_for(report, tmp_path))
+
+    assert report.payload["input"]["warnings"][0] in text
+    assert "Slice axis: 2 (inferred_geometry)" in text
+    assert "Sidecars: scan.json" in text
+    summary = report.payload["summary"]
+    assert summary["skipped"] > 0
+    assert f"SKIPPED {summary['skipped']}" in text
+    assert f"INFO {summary['info']}" in text
+
+
+def test_html_check_values_are_readable(tmp_path: Path) -> None:
+    report = assess_path(_dicom_series(tmp_path), preset="t1w-3d")
+
+    text = _visible_text(_html_for(report, tmp_path))
+
+    assert "missing estimated: 0" in text
+    assert "{'" not in text
+
+
+def test_mosaic_tiles_carry_their_slice_index(tmp_path: Path) -> None:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), seed=5)
+    vol, aff, meta, _ = apply_injections(vol, aff, meta, ["zero-slice:17"])
+    nii, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "z.nii.gz")
+
+    out = write_outputs(assess_path(nii, preset="t1w-3d"), tmp_path / "out", write_html=True)
+    labels = _read_tile_labels(_decode_png(out["mosaic_png"].read_bytes()))
+
+    assert labels == sorted(set(labels))
+    assert {0, 17, 35} <= set(labels)
+
+
+def test_4d_findings_get_a_thumbnail_of_the_flagged_volume(tmp_path: Path) -> None:
+    vol, aff, meta = generate_phantom(shape=(64, 64, 36), n_volumes=6, seed=3)
+    vol, aff, meta, _ = apply_injections(vol, aff, meta, ["temporal-drop:3:18", "zipper:10:12"])
+    nii, _ = write_phantom_nifti(vol, aff, meta, tmp_path / "bold.nii.gz")
+    report = assess_path(nii, preset="epi-bold")
+    zipper = _check(report, "zipper_line")["findings"][0]
+    assert (zipper["volume"], zipper["slice"], zipper["axis"], zipper["index"]) == (0, 10, "col", 12)
+
+    page = _html_for(report, tmp_path)
+    thumbs = _thumbnails(page)
+
+    assert "median of 6 volumes" in _visible_text(page)
+    dropped = thumbs[(3, 18)]
+    margin = (dropped.shape[0] - 64) // 2
+    pixels = dropped[margin:-margin, margin:-margin, 0].ravel()
+    similarity = [np.corrcoef(pixels, vol[:, :, 18, t].ravel())[0, 1] for t in range(6)]
+    assert int(np.argmax(similarity)) == 3
+    red = np.all(thumbs[(0, 10)] == np.array([220, 48, 48]), axis=-1)
+    assert red[:margin, margin + 12].any() and red[-margin:, margin + 12].any()
+    assert not red[margin:-margin, margin:-margin].any()
+    assert page == _html_for(report, tmp_path)
+    assert 'src="http' not in page

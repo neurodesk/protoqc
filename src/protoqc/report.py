@@ -8,6 +8,7 @@ import gzip
 import html
 import io
 import json
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -54,8 +55,39 @@ def _encode_png_rgb(rgb: np.ndarray) -> bytes:
     )
 
 
+_FLAG_RGB = (220, 48, 48)
+_LABEL_RGB = (255, 220, 0)
+# 3x5 bitmap digits, row by row, so slice labels need no font library.
+_DIGIT_GLYPHS = {
+    "0": "111101101101111", "1": "010110010010111", "2": "111001111100111", "3": "111001111001111",
+    "4": "101101111001001", "5": "111100111001111", "6": "111100111101111", "7": "111001001001001",
+    "8": "111101111101111", "9": "111101111001111",
+}
+
+
+def _draw_number(canvas: np.ndarray, y: int, x: int, number: int, scale: int) -> None:
+    for pos, digit in enumerate(str(number)):
+        bits = np.array([c == "1" for c in _DIGIT_GLYPHS[digit]]).reshape(5, 3)
+        mask = np.kron(bits, np.ones((scale, scale), dtype=bool))
+        left = x + pos * 4 * scale
+        canvas[y : y + 5 * scale, left : left + 3 * scale][mask] = _LABEL_RGB
+
+
+def _gray_rgb(sl: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    filled = np.where(np.isfinite(sl), sl, lo)
+    gray = np.clip((filled - lo) / max(hi - lo, 1e-12) * 255.0, 0, 255).astype(np.uint8)
+    return np.stack([gray, gray, gray], axis=-1)
+
+
+def _display_window(volume: np.ndarray) -> tuple[float, float]:
+    fin = volume[np.isfinite(volume)]
+    if fin.size == 0:
+        return 0.0, 1.0
+    return float(np.percentile(fin, 1.0)), float(np.percentile(fin, 99.0))
+
+
 def _render_mosaic_png_bytes(report: QCReport, max_tiles: int = 12) -> bytes:
-    """Render a deterministic grayscale slice mosaic PNG with flagged-slice red frames and defect overlays."""
+    """Render a deterministic grayscale slice mosaic PNG with index labels, red frames and defect overlays."""
     vol_nat, _ = get_reference_volume_3d(report.series)
     vol_sl = _orient_slice_last(vol_nat, report.series.slice_axis)
     nx, ny, nz = vol_sl.shape
@@ -78,10 +110,7 @@ def _render_mosaic_png_bytes(report: QCReport, max_tiles: int = 12) -> bytes:
     chosen = sorted(chosen_set)
 
     # Single scan-wide display scaling
-    fin = vol_sl[np.isfinite(vol_sl)]
-    lo = float(np.percentile(fin, 1.0)) if fin.size > 0 else 0.0
-    hi = float(np.percentile(fin, 99.0)) if fin.size > 0 else 1.0
-    span = max(hi - lo, 1e-12)
+    lo, hi = _display_window(vol_sl)
 
     # Optional overlay: relative field voids (< 0.55) or noise spikes (> 0.45)
     rel_field_nat = report.native_maps.get("local_relative_field")
@@ -92,15 +121,16 @@ def _render_mosaic_png_bytes(report: QCReport, max_tiles: int = 12) -> bytes:
     cols = min(4, len(chosen))
     rows = (len(chosen) + cols - 1) // cols
     pad = 4
-    cell_h, cell_w = nx + 2 * pad, ny + 2 * pad
+    scale = max(1, min(nx, ny) // 64)
+    label_h = 5 * scale + 2
+    label_w = (4 * len(str(nz - 1)) - 1) * scale
+    cell_h, cell_w = label_h + nx + 2 * pad, max(ny, label_w) + 2 * pad
     canvas = np.full((rows * cell_h, cols * cell_w, 3), 24, dtype=np.uint8)
 
     for idx, z in enumerate(chosen):
         r = idx // cols
         c = idx % cols
-        sl = np.where(np.isfinite(vol_sl[:, :, z]), vol_sl[:, :, z], lo)
-        gray = np.clip((sl - lo) / span * 255.0, 0, 255).astype(np.uint8)
-        tile_rgb = np.stack([gray, gray, gray], axis=-1)
+        tile_rgb = _gray_rgb(vol_sl[:, :, z], lo, hi)
 
         if rel_field_sl is not None:
             void_px = (rel_field_sl[:, :, z] > 0) & (rel_field_sl[:, :, z] < 0.55)
@@ -114,10 +144,134 @@ def _render_mosaic_png_bytes(report: QCReport, max_tiles: int = 12) -> bytes:
         y0 = r * cell_h
         x0 = c * cell_w
         if z in flagged:
-            canvas[y0 : y0 + cell_h, x0 : x0 + cell_w] = np.array([220, 48, 48], dtype=np.uint8)
-        canvas[y0 + pad : y0 + pad + nx, x0 + pad : x0 + pad + ny] = tile_rgb
+            canvas[y0 : y0 + cell_h, x0 : x0 + cell_w] = _FLAG_RGB
+            canvas[y0 + pad : y0 + pad + label_h, x0 + pad : x0 + cell_w - pad] = 24
+        _draw_number(canvas, y0 + pad, x0 + pad, z, scale)
+        top = y0 + pad + label_h
+        canvas[top : top + nx, x0 + pad : x0 + pad + ny] = tile_rgb
 
     return _encode_png_rgb(canvas)
+
+
+_MAX_THUMBNAILS = 200
+
+
+def _volume_finding_targets(report: QCReport) -> list[tuple[tuple[int, int], dict[str, Any]]]:
+    """Group the findings that name a volume by the (volume, slice) image that shows them."""
+    data = report.series.data
+    if data.ndim != 4:
+        return []
+    n_slices, n_vols = data.shape[report.series.slice_axis], data.shape[3]
+    targets: dict[tuple[int, int], dict[str, Any]] = {}
+    for chk in report.payload["checks"]:
+        for finding in chk.get("findings", []):
+            volume = finding.get("volume")
+            if not isinstance(volume, int) or not 0 <= volume < n_vols:
+                continue
+            note = None
+            if isinstance(finding.get("slice"), int):
+                slices = [finding["slice"]]
+            else:
+                slices = finding.get("slices") or finding.get("between_slices")
+                if not slices:
+                    slices, note = [n_slices // 2], "whole-volume finding, middle slice shown"
+            for z in slices:
+                if not isinstance(z, int) or not 0 <= z < n_slices:
+                    continue
+                target = targets.setdefault((volume, z), {"checks": [], "notes": [], "row": set(), "col": set()})
+                if chk["id"] not in target["checks"]:
+                    target["checks"].append(chk["id"])
+                if note and note not in target["notes"]:
+                    target["notes"].append(note)
+                if finding.get("axis") in ("row", "col") and isinstance(finding.get("index"), int):
+                    target[finding["axis"]].add(finding["index"])
+    return sorted(targets.items())
+
+
+def _render_thumbnail_png(slice_2d: np.ndarray, lo: float, hi: float, rows: set[int], cols: set[int]) -> bytes:
+    """One slice with flagged rows and columns ticked in the margin, never over the image."""
+    h, w = slice_2d.shape
+    m = max(4, max(h, w) // 16)
+    canvas = np.full((h + 2 * m, w + 2 * m, 3), 24, dtype=np.uint8)
+    image = _gray_rgb(slice_2d, lo, hi)
+    image[~np.isfinite(slice_2d)] = (255, 0, 255)
+    canvas[m : m + h, m : m + w] = image
+    for row in rows:
+        if 0 <= row < h:
+            canvas[m + row, : m - 1] = _FLAG_RGB
+            canvas[m + row, m + w + 1 :] = _FLAG_RGB
+    for col in cols:
+        if 0 <= col < w:
+            canvas[: m - 1, m + col] = _FLAG_RGB
+            canvas[m + h + 1 :, m + col] = _FLAG_RGB
+    return _encode_png_rgb(canvas)
+
+
+def _thumbnails_html(report: QCReport) -> str:
+    targets = _volume_finding_targets(report)
+    if not targets:
+        return ""
+    series = report.series
+    windows: dict[int, tuple[float, float]] = {}
+    figures = []
+    for (volume, z), target in targets[:_MAX_THUMBNAILS]:
+        vol_sl = _orient_slice_last(series.data[:, :, :, volume], series.slice_axis)
+        if volume not in windows:
+            windows[volume] = _display_window(vol_sl)
+        png = _render_thumbnail_png(vol_sl[:, :, z], *windows[volume], target["row"], target["col"])
+        width = vol_sl.shape[1] + 2 * max(4, max(vol_sl.shape[:2]) // 16)
+        marks = [f"{kind} {', '.join(str(i) for i in sorted(target[kind]))}" for kind in ("row", "col") if target[kind]]
+        caption = "; ".join([f"volume {volume}, slice {z}", ", ".join(target["checks"]), *marks, *target["notes"]])
+        figures.append(
+            f'<figure data-volume="{volume}" data-slice="{z}">'
+            f'<img width="{width * max(1, 256 // width)}" alt="{html.escape(caption)}" '
+            f'src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}"/>'
+            f"<figcaption>{html.escape(caption)}</figcaption></figure>"
+        )
+    omitted = len(targets) - len(figures)
+    more = f"<p><b>{omitted} more flagged images are not shown.</b> See report.json.</p>" if omitted else ""
+    return (
+        "<h2>Flagged volumes</h2>"
+        '<p class="muted">Each image is the exact volume and slice named by a finding, windowed on that volume. '
+        "Red ticks in the margin mark a flagged row or column. Magenta marks non-finite voxels. "
+        "Indices start at 0.</p>"
+        f'<div class="thumbs">{"".join(figures)}</div>{more}'
+    )
+
+
+def _reference_volume_note(report: QCReport) -> str:
+    """Say which volume of a 4D input the mosaic shows."""
+    if report.series.data.ndim != 4:
+        return ""
+    _, desc = get_reference_volume_3d(report.series)
+    if match := re.match(r"vol_(\d+)", desc):
+        shown = f"volume {match[1]} only"
+    elif match := re.match(r"median_b(\d+)_n(\d+)", desc):
+        shown = f"the voxelwise median of {match[2]} volumes with b = {match[1]}"
+    else:
+        shown = f"the voxelwise median of {re.match(r'median_all_n(\d+)', desc)[1]} volumes"
+    return (
+        f"<p>4D input with {report.series.data.shape[3]} volumes. The mosaic shows {shown} "
+        f"(reference volume <code>{html.escape(desc)}</code>), not every volume.</p>"
+    )
+
+
+def _value_text(value: Any, *, nested: bool = False) -> str:
+    """Render a check value as plain text, one top-level mapping entry per line."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return format(value, ".6g")
+    if isinstance(value, dict):
+        entries = [f"{str(k).replace('_', ' ')}: {_value_text(v, nested=True)}" for k, v in value.items()]
+        if not entries:
+            return "—"
+        return f"({'; '.join(entries)})" if nested else "\n".join(entries)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_value_text(v, nested=True) for v in value) or "—"
+    return str(value)
 
 
 def _render_mosaic_png_b64(report: QCReport, max_tiles: int = 12) -> str:
@@ -187,11 +341,12 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
     for chk in p["checks"]:
         st = chk["status"]
         col = {"pass": "#15803d", "warn": "#b45309", "fail": "#b91c1c", "info": "#0284c7", "skipped": "#64748b", "unavailable": "#6d28d9"}.get(st, "#334155")
+        value_html = html.escape(_value_text(chk.get("value"))).replace("\n", "<br>")
         findings_json = html.escape(json.dumps(chk.get("findings", []), sort_keys=True)) if chk.get("findings") else "—"
         check_rows_html.append(
             f"<tr><td><code>{html.escape(chk['id'])}</code></td>"
             f"<td style='color:{col};font-weight:700'>{html.escape(st.upper())}</td>"
-            f"<td>{html.escape(str(chk.get('value', '')))}</td>"
+            f"<td>{value_html}</td>"
             f"<td>{html.escape(chk.get('message', ''))}</td>"
             f"<td><details><summary>{len(chk.get('findings', []))} finding(s)</summary><pre>{findings_json}</pre></details></td></tr>"
         )
@@ -216,6 +371,21 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
     else:
         mosaic_b64 = base64.b64encode(mosaic_png_bytes).decode("ascii") if mosaic_png_bytes else ""
 
+    inp = p["input"]
+    shape_text = " × ".join(str(n) for n in inp["shape"])
+    voxel_text = " × ".join(_value_text(v) for v in inp["voxel_sizes_mm"])
+    counts_html = " · ".join(
+        f"<span>{status.upper()} <b>{p['summary'][status]}</b></span>"
+        for status in ("pass", "warn", "fail", "unavailable", "info", "skipped")
+    )
+    axis_source = f" ({inp['slice_axis_source']})" if inp["slice_axis_source"] else ""
+    sidecars_text = ", ".join(inp["sidecar_sources"]) or "none"
+    warnings_html = (
+        "<ul>" + "".join(f"<li>{html.escape(w)}</li>" for w in inp["warnings"]) + "</ul>"
+        if inp["warnings"]
+        else " none"
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -233,6 +403,10 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
   .chart {{ border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px; }}
   .muted {{ color: #64748b; }}
   img.mosaic {{ max-width: 100%; image-rendering: pixelated; border: 1px solid #cbd5e1; border-radius: 4px; }}
+  .warnings {{ background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; padding: 8px 14px; margin: 10px 0; }}
+  .thumbs {{ display: flex; flex-wrap: wrap; gap: 12px; }}
+  .thumbs figure {{ margin: 0; font-size: 12px; max-width: 320px; }}
+  .thumbs img {{ max-width: 100%; image-rendering: pixelated; }}
 </style>
 </head>
 <body>
@@ -240,15 +414,22 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
   <span class="badge">{html.escape(verdict)}</span>
   <div>
     <strong>{html.escape(p['input']['source_label'])}</strong>
-    <div class="muted">protoqc {html.escape(p['tool_version'])} | profile: {html.escape(p['profile']['name'])} ({html.escape(p['profile']['profile_sha256'][:12])}) | shape: {p['input']['shape']} | voxel: {p['input']['voxel_sizes_mm']} mm</div>
+    <div class="muted">protoqc {html.escape(p['tool_version'])} | profile: {html.escape(p['profile']['name'])} ({html.escape(p['profile']['profile_sha256'][:12])}) | shape: {shape_text} | voxel: {voxel_text} mm</div>
+    <div>{counts_html}</div>
   </div>
 </div>
+
+<p><b>Slice axis:</b> {inp['slice_axis']}{html.escape(axis_source)}<br>
+<b>Sidecars:</b> {html.escape(sidecars_text)}</p>
+<div class="warnings"><b>Input warnings:</b>{warnings_html}</div>
 
 <h2>QC Checks</h2>
 <table>
   <thead><tr><th>Check</th><th>Status</th><th>Value</th><th>Message</th><th>Findings</th></tr></thead>
   <tbody>{''.join(check_rows_html)}</tbody>
 </table>
+
+{_thumbnails_html(report)}
 
 <h2>Protocol Acquisition Conformance</h2>
 {('<table><thead><tr><th>Field</th><th>Status</th><th>Observed</th><th>Expected</th><th>Message</th></tr></thead><tbody>' + ''.join(acq_rows_html) + '</tbody></table>') if acq_rows_html else '<p class="muted">No acquisition constraints configured.</p>'}
@@ -262,6 +443,8 @@ def render_html_report(report: QCReport, *, mosaic_png_bytes: bytes | None = Non
 
 <h2>Slice Mosaic (Red border = flagged slice; warm tint = local void/noise)</h2>
 {(f'<img class="mosaic" alt="Slice mosaic" src="data:image/png;base64,{mosaic_b64}"/>') if mosaic_b64 else '<p class="muted">Empty volume.</p>'}
+<p class="muted">The yellow number above each tile is its slice index, starting at 0.</p>
+{_reference_volume_note(report)}
 </body>
 </html>
 """

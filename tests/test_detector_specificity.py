@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import nibabel as nib
@@ -82,6 +83,45 @@ def test_lost_slices_are_blank_slices_wherever_they_are(tmp_path: Path, lost: li
     check = _check(_assess(tmp_path, vol), "blank_slice")
     assert check["status"] == "fail"
     assert [f["slice"] for f in check["findings"]] == lost
+
+
+def _head_with_steps() -> np.ndarray:
+    """Cross-sections that grow slowly from one end and jump at the other, as a cropped scan has."""
+    rng = np.random.default_rng(5)
+    radius = np.r_[np.linspace(3, 9, 12), np.full(6, 24), np.linspace(24, 20, 6)]
+    x, y = np.ogrid[:64, :64]
+    body = ((x - 32) ** 2 + (y - 32) ** 2)[:, :, None] < (radius**2)[None, None, :]
+    shape = (64, 64, len(radius))
+    return np.where(body, _textured(shape, rng), 0.0) + _air(shape, rng)
+
+
+@pytest.mark.parametrize(
+    ("make", "lost"),
+    [
+        (lambda: _head_on_neck()[:, :, :21:2], [4]),
+        (lambda: _head_on_neck()[:, :, :21:2], [7]),
+        (lambda: _head_on_neck(6.0)[:, :, ::3], [3, 4]),
+        (lambda: _head_on_neck(), [14, 15]),
+        (lambda: _head_on_neck(), []),
+        (lambda: _head_with_steps(), [11]),
+        (lambda: _head_with_steps(), [12]),
+        (lambda: _head_with_steps(), []),
+        (lambda: _brain_in_air(), [3, 30]),
+        (lambda: _brain_in_air(), []),
+    ],
+)
+def test_blank_slices_do_not_depend_on_slice_order(
+    tmp_path: Path, make: Callable[[], np.ndarray], lost: list[int]
+) -> None:
+    vol = make()
+    vol[:, :, lost] *= 0.02
+    last = vol.shape[2] - 1
+
+    forward = _check(_assess(tmp_path, vol, **ONLY_SLICES), "blank_slice")
+    backward = _check(_assess(tmp_path, vol[:, :, ::-1], **ONLY_SLICES), "blank_slice")
+
+    assert [f["slice"] for f in forward["findings"]] == lost
+    assert sorted(last - f["slice"] for f in backward["findings"]) == lost
 
 
 def _defaced_head() -> np.ndarray:

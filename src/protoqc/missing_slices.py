@@ -97,24 +97,24 @@ def _abrupt_dropout_indices(fg_frac: np.ndarray, *, max_ratio: float, min_outsid
 
     A lost slice has normal anatomy right up to it on both sides. A neck or a crown can be just
     as thin, but it gets there gradually, so each run is compared with the slices next to it and
-    never with the rest of the volume.
+    never with the rest of the volume. A run qualifies when every slice in it stays below
+    ``max_ratio`` times the smaller of its two sides, where a side is the larger of the two slices
+    next to the run. Both sides enter alike, so the slice order cannot change the answer.
     """
     n = int(fg_frac.shape[0])
     flagged: set[int] = set()
     for start in range(1, n - 1):
         before = float(np.max(fg_frac[max(0, start - 2) : start]))
-        if before < min_outside or fg_frac[start] >= max_ratio * before:
+        if before < min_outside:
             continue
-        stop = start
-        while stop < n and fg_frac[stop] < max_ratio * before:
-            stop += 1
-        if stop >= n:
-            continue
-        after = float(np.max(fg_frac[stop : stop + 2]))
-        if after < min_outside or fg_frac[stop - 1] >= max_ratio * after:
-            continue
-        limit = max_ratio * min(before, after)
-        flagged.update(k for k in range(start, stop) if fg_frac[k] < limit)
+        peak = 0.0
+        for stop in range(start + 1, n):
+            peak = max(peak, float(fg_frac[stop - 1]))
+            if peak >= max_ratio * before:
+                break
+            after = float(np.max(fg_frac[stop : stop + 2]))
+            if after >= min_outside and peak < max_ratio * after:
+                flagged.update(range(start, stop))
     return flagged
 
 

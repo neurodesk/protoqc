@@ -13,8 +13,10 @@ from typing import Any
 import yaml
 
 PROFILE_VERSION = 1
+DEFAULT_PRESET = "generic-3d"
 
 VALID_SLICE_AXES = ("auto", "0", "1", "2", "i", "j", "k")
+VALID_SLICE_AXIS_FALLBACKS = ("guess", "unavailable")
 VALID_PE_AXES = ("auto", "row", "col", "column", "0", "1", "2", "i", "j", "k")
 VALID_BACKGROUND_MODES = ("auto", "air", "zeroed")
 VALID_MASK_METHODS = ("otsu_lcc", "percentile", "file", "fov")
@@ -66,6 +68,8 @@ def _base_profile() -> dict[str, Any]:
         "description": "Generic deterministic MRI protocol QC profile.",
         "geometry": {
             "slice_axis": "auto",
+            # What to do when no header, sidecar or profile declares the slice axis.
+            "slice_axis_fallback": "guess",
             "phase_encode_axis": "auto",
             "expect_unclipped_ends": False,
             "defaced": False,
@@ -587,6 +591,8 @@ def validate_profile_dict(profile: Any) -> dict[str, Any]:
     slice_ax_s = str(geom.get("slice_axis")).strip().lower()
     if slice_ax_s not in VALID_SLICE_AXES:
         raise ProfileValidationError(f"geometry.slice_axis must be one of {VALID_SLICE_AXES}")
+    if geom.get("slice_axis_fallback") not in VALID_SLICE_AXIS_FALLBACKS:
+        raise ProfileValidationError(f"geometry.slice_axis_fallback must be one of {VALID_SLICE_AXIS_FALLBACKS}")
     pe_ax_s = str(geom.get("phase_encode_axis")).strip().lower()
     if pe_ax_s not in VALID_PE_AXES:
         raise ProfileValidationError(f"geometry.phase_encode_axis must be one of {VALID_PE_AXES}")
@@ -775,11 +781,28 @@ def load_profile(profile_path: str | Path | None = None, preset: str | None = No
     if profile_path is not None and preset is not None:
         raise ProfileValidationError("Specify either profile_path or preset, not both")
     if profile_path is None:
-        return get_preset(preset or "generic-3d")
+        return get_preset(preset or DEFAULT_PRESET)
     path = Path(profile_path).resolve()
     raw = _load_raw_mapping(path)
     resolved = _resolve_extends(raw, path.parent, {str(path)})
     return validate_profile_dict(resolved)
+
+
+def base_preset_name(profile_path: str | Path | None = None, preset: str | None = None) -> str:
+    """Name the built-in preset at the root of a loadable profile's `extends` chain."""
+    if profile_path is None:
+        return preset or DEFAULT_PRESET
+    path = Path(profile_path).resolve()
+    while True:
+        extends = _load_raw_mapping(path).get("extends")
+        if extends is None:
+            return DEFAULT_PRESET
+        if extends.startswith("preset:"):
+            return extends.split(":", 1)[1].strip()
+        if extends in _PRESET_OVERRIDES:
+            return extends
+        parent = Path(extends)
+        path = (parent if parent.is_absolute() else path.parent / parent).resolve()
 
 
 def profile_sha256(profile: dict[str, Any]) -> str:

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import nibabel as nib
 import numpy as np
@@ -112,6 +113,272 @@ def generate_phantom(
     return vol, affine, meta
 
 
+@dataclass
+class _InjectionState:
+    """What one injection may read and change."""
+
+    vol: np.ndarray
+    md: dict[str, Any]
+    rng: np.random.Generator
+    pe_axis: int
+    dicom_ops: list[dict[str, Any]] = field(default_factory=list)
+
+    def view3d(self) -> np.ndarray:
+        return self.vol[:, :, :, 0] if self.vol.ndim == 4 else self.vol
+
+
+@dataclass(frozen=True)
+class Injection:
+    usage: str  # spec syntax, e.g. "zero-slice[:Z]"
+    help: str
+    apply: Callable[[_InjectionState, list[str]], dict[str, Any]]
+
+
+INJECTIONS: dict[str, Injection] = {}
+
+
+def _injection(kind: str, args: str, text: str) -> Callable[[Callable], Callable]:
+    def register(func: Callable) -> Callable:
+        INJECTIONS[kind] = Injection(kind + args, text, func)
+        return func
+
+    return register
+
+
+@_injection("zero-slice", "[:Z]", "set slice Z to zero")
+def _inject_zero_slice(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    if state.vol.ndim == 4:
+        state.vol[:, :, z, 0] = 0.0
+    else:
+        state.vol[:, :, z] = 0.0
+    return {"kind": "zero-slice", "slice": z}
+
+
+@_injection("corrupt-slice", "[:Z]", "replace the tissue in slice Z with structured noise")
+def _inject_corrupt_slice(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    v3 = state.view3d()
+    p98 = float(np.percentile(v3, 98))
+    fg_vals = v3[v3 > 0.30 * p98]
+    med = float(np.median(fg_vals)) if fg_vals.size > 0 else p98 * 0.7
+    # Uncorrelated structured corruption preserving foreground intensity so blank check
+    # does not mask it and 2-hop skip-correlation disambiguates it as a corrupted slice.
+    noise_sl = np.abs(state.rng.normal(med, 0.35 * med, size=v3[:, :, z].shape))
+    mask = v3[:, :, z] > 0.25 * p98
+    v3[:, :, z] = np.where(mask, noise_sl, v3[:, :, z])
+    return {"kind": "corrupt-slice", "slice": z}
+
+
+@_injection("delete-slice", "[:Z[:COUNT]]", "remove COUNT slices (default 2) from slice Z")
+def _inject_delete_slice(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    # Delete a small slab or single slice from NIfTI
+    n_del = int(args[1]) if len(args) > 1 else 2
+    keep = [i for i in range(state.vol.shape[2]) if not (z <= i < z + n_del)]
+    state.vol = state.vol[:, :, keep, :] if state.vol.ndim == 4 else state.vol[:, :, keep]
+    return {"kind": "delete-slice", "deleted_slices": list(range(z, z + n_del))}
+
+
+@_injection("drop-file", "[:Z]", "DICOM only: do not write slice Z")
+def _inject_drop_file(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    state.dicom_ops.append({"op": "drop_file", "slice": z})
+    return {"kind": "drop-file", "slice": z}
+
+
+@_injection("duplicate-pos", "[:Z]", "DICOM only: write slice Z twice at one position")
+def _inject_duplicate_pos(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    state.dicom_ops.append({"op": "duplicate_pos", "slice": z})
+    return {"kind": "duplicate-pos", "slice": z}
+
+
+@_injection("duplicate-slice", "[:Z]", "copy slice Z onto slice Z+1")
+def _inject_duplicate_slice(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    if state.vol.ndim == 4:
+        state.vol[:, :, z + 1, 0] = state.vol[:, :, z, 0]
+    else:
+        state.vol[:, :, z + 1] = state.vol[:, :, z]
+    return {"kind": "duplicate-slice", "slices": [z, z + 1]}
+
+
+@_injection("interleave-drop", "[:FACTOR]", "scale every odd slice by FACTOR (default 0.72)")
+def _inject_interleave_drop(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    factor = float(args[0]) if args else 0.72
+    v3 = state.view3d()
+    v3[:, :, 1::2] *= factor
+    return {"kind": "interleave-drop", "factor": factor}
+
+
+@_injection("temporal-drop", "[:T[:Z[:FACTOR]]]", "4D only: scale slice Z of volume T (default 3) by FACTOR (default 0.55)")
+def _inject_temporal_drop(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    if state.vol.ndim != 4:
+        raise ValueError("temporal-drop requires a 4D volume")
+    t = int(args[0]) if len(args) > 0 else 3
+    z = int(args[1]) if len(args) > 1 else state.vol.shape[2] // 2
+    factor = float(args[2]) if len(args) > 2 else 0.55
+    state.vol[:, :, z, t] *= factor
+    return {"kind": "temporal-drop", "volume": t, "slice": z, "factor": factor}
+
+
+@_injection("truncate-top", "[:COUNT]", "crop COUNT slices from the top (default a quarter)")
+def _inject_truncate_top(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    n_crop = int(args[0]) if args else state.vol.shape[2] // 4
+    state.vol = state.vol[:, :, :-n_crop, :] if state.vol.ndim == 4 else state.vol[:, :, :-n_crop]
+    if isinstance(state.md.get("SliceTiming"), list):
+        state.md["SliceTiming"] = state.md["SliceTiming"][: state.vol.shape[2]]
+    return {"kind": "truncate-top", "cropped_slices": n_crop}
+
+
+@_injection("local-blur", "[:SIGMA]", "blur one region in-plane (default 3 voxels)")
+def _inject_local_blur(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    from scipy import ndimage
+
+    sigma = float(args[0]) if args else 3.0
+    v3 = state.view3d()
+    nx, ny, nz = v3.shape
+    # Blur an edge-bearing quadrant (upper-left-anterior)
+    x0, x1 = int(0.15 * nx), int(0.55 * nx)
+    y0, y1 = int(0.15 * ny), int(0.55 * ny)
+    z0, z1 = int(0.25 * nz), int(0.75 * nz)
+    blurred = ndimage.gaussian_filter(v3, sigma=(sigma, sigma, 0.5))
+    v3[x0:x1, y0:y1, z0:z1] = blurred[x0:x1, y0:y1, z0:z1]
+    return {"kind": "local-blur", "sigma": sigma, "bbox_vox": [x0, x1, y0, y1, z0, z1]}
+
+
+@_injection("pe-motion", "[:SIGMA]", "blur along the phase-encode axis (default 3 voxels)")
+def _inject_pe_motion(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    from scipy import ndimage
+
+    sigma = float(args[0]) if args else 3.0
+    v3 = state.view3d()
+    sig_vec = [0.0, 0.0, 0.0]
+    sig_vec[state.pe_axis] = sigma
+    v3[:] = ndimage.gaussian_filter(v3, sigma=tuple(sig_vec))
+    return {"kind": "pe-motion", "sigma": sigma, "pe_axis": state.pe_axis}
+
+
+@_injection("signal-void", "[:FACTOR]", "attenuate a focal region down to FACTOR (default 0.18)")
+def _inject_signal_void(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    factor = float(args[0]) if args else 0.18
+    v3 = state.view3d()
+    nx, ny, nz = v3.shape
+    xx, yy, zz = np.meshgrid(
+        np.arange(nx, dtype=np.float64),
+        np.arange(ny, dtype=np.float64),
+        np.arange(nz, dtype=np.float64),
+        indexing="ij",
+    )
+    cx, cy, cz = 0.30 * nx, 0.30 * ny, 0.50 * nz
+    rad2 = ((xx - cx) / (0.18 * nx)) ** 2 + ((yy - cy) / (0.18 * ny)) ** 2 + ((zz - cz) / (0.22 * nz)) ** 2
+    atten = 1.0 - (1.0 - factor) * np.exp(-0.5 * rad2)
+    v3 *= atten
+    return {"kind": "signal-void", "factor": factor, "center_vox": [round(cx, 1), round(cy, 1), round(cz, 1)]}
+
+
+@_injection("local-noise", "[:MULT]", "add noise to one region (default 4.5 times the background)")
+def _inject_local_noise(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    mult = float(args[0]) if args else 4.5
+    v3 = state.view3d()
+    nx, ny, nz = v3.shape
+    x0, x1 = int(0.50 * nx), int(0.85 * nx)
+    y0, y1 = int(0.50 * ny), int(0.85 * ny)
+    z0, z1 = int(0.25 * nz), int(0.75 * nz)
+    scale = float(np.percentile(v3, 95)) * 0.02 * mult
+    v3[x0:x1, y0:y1, z0:z1] = np.clip(
+        v3[x0:x1, y0:y1, z0:z1] + state.rng.normal(0.0, scale, size=(x1 - x0, y1 - y0, z1 - z0)),
+        0.0,
+        None,
+    )
+    return {"kind": "local-noise", "mult": mult, "bbox_vox": [x0, x1, y0, y1, z0, z1]}
+
+
+@_injection("zero-air", "", "set background air to exactly zero")
+def _inject_zero_air(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    v3 = state.view3d()
+    thr = float(np.percentile(v3, 95)) * 0.14
+    v3[v3 < thr] = 0.0
+    return {"kind": "zero-air"}
+
+
+@_injection("rf-spike", "[:Z[:AMP]]", "add a k-space spike ripple to slice Z (default AMP 0.14)")
+def _inject_rf_spike(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    amp = float(args[1]) if len(args) > 1 else 0.14
+    v3 = state.view3d()
+    sl = v3[:, :, z]
+    nx, ny = sl.shape
+    yy, xx = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+    scale = float(np.percentile(v3, 95))
+    # Sinusoidal ripple corresponds to a crisp conjugate k-space spike pair at (ky=11, kx=9)
+    ky, kx = max(6, nx // 5), max(5, ny // 6)
+    stripe = amp * scale * np.cos(2.0 * math.pi * (ky * yy / nx + kx * xx / ny))
+    v3[:, :, z] = np.clip(sl + stripe, 0.0, None)
+    return {"kind": "rf-spike", "slice": z, "ky": ky, "kx": kx, "amp": amp}
+
+
+@_injection("zipper", "[:Z[:COL]]", "add a bright line along column COL of slice Z")
+def _inject_zipper(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    z = int(args[0]) if args else state.vol.shape[2] // 2
+    col = int(args[1]) if len(args) > 1 else state.vol.shape[1] // 2
+    v3 = state.view3d()
+    scale = float(np.percentile(v3, 95))
+    v3[:, col, z] += 0.45 * scale
+    return {"kind": "zipper", "slice": z, "axis": "col", "index": col}
+
+
+@_injection("pe-ghost", "[:FRACTION]", "add a half-FOV ghost to the middle slices (default 0.12)")
+def _inject_pe_ghost(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    frac = float(args[0]) if args else 0.12
+    v3 = state.view3d()
+    nz = v3.shape[2]
+    z0, z1 = max(2, nz // 3), min(nz - 2, (2 * nz) // 3)
+    for z in range(z0, z1):
+        shifted = np.roll(v3[:, :, z], shift=v3.shape[state.pe_axis] // 2, axis=state.pe_axis)
+        v3[:, :, z] += frac * shifted
+    return {"kind": "pe-ghost", "frac": frac, "slices": [z0, z1], "pe_axis": state.pe_axis}
+
+
+@_injection("gibbs-ringing", "[:KEEP]", "keep only the KEEP fraction of k-space in one region (default 0.45)")
+def _inject_gibbs_ringing(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    keep = float(args[0]) if args else 0.45
+    v3 = state.view3d()
+    nx, ny, nz = v3.shape
+    # Apply strong k-space truncation to a localized slab/region
+    x0, x1 = int(0.15 * nx), int(0.85 * nx)
+    y0, y1 = int(0.15 * ny), int(0.85 * ny)
+    z0, z1 = int(0.25 * nz), int(0.75 * nz)
+    kx_keep = max(4, int(nx * keep / 2.0))
+    ky_keep = max(4, int(ny * keep / 2.0))
+    cx, cy = nx // 2, ny // 2
+    mask_k = np.zeros((nx, ny), dtype=np.float64)
+    mask_k[cx - kx_keep : cx + kx_keep, cy - ky_keep : cy + ky_keep] = 1.0
+    for z in range(z0, z1):
+        f = np.fft.fftshift(np.fft.fft2(v3[:, :, z]))
+        recon = np.real(np.fft.ifft2(np.fft.ifftshift(f * mask_k)))
+        v3[x0:x1, y0:y1, z] = np.clip(recon[x0:x1, y0:y1], 0.0, None)
+    return {"kind": "gibbs-ringing", "keep_frac": keep, "slices": [z0, z1]}
+
+
+@_injection("defaced", "", "zero the anterior-inferior face")
+def _inject_defaced(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    # Planar zero-cut across anterior-inferior face touching the volume border
+    v3 = state.view3d()
+    nx, ny, nz = v3.shape
+    y_cut = int(0.34 * ny)
+    z_cut = int(0.45 * nz)
+    v3[:, :y_cut, :z_cut] = 0.0
+    return {"kind": "defaced", "y_cut": y_cut, "z_cut": z_cut}
+
+
+@_injection("protocol-mismatch", "", "raise RepetitionTime by half")
+def _inject_protocol_mismatch(state: _InjectionState, args: list[str]) -> dict[str, Any]:
+    state.md["RepetitionTime"] = float(state.md.get("RepetitionTime", 2.3)) * 1.5
+    return {"kind": "protocol-mismatch", "field": "RepetitionTime"}
+
+
 def apply_injections(
     data: np.ndarray,
     affine: np.ndarray,
@@ -122,224 +389,22 @@ def apply_injections(
     pe_axis: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any], dict[str, Any]]:
     """Apply deterministic controlled artifact/defect injections and return ground truth."""
-    rng = np.random.default_rng(seed)
-    vol = np.array(data, dtype=np.float64, copy=True)
-    aff = np.array(affine, dtype=np.float64, copy=True)
-    md = dict(meta)
-    gt: dict[str, Any] = {"injections": [], "dicom_ops": []}
-
-    def _view3d() -> np.ndarray:
-        return vol[:, :, :, 0] if vol.ndim == 4 else vol
-
+    state = _InjectionState(
+        vol=np.array(data, dtype=np.float64, copy=True),
+        md=dict(meta),
+        rng=np.random.default_rng(seed),
+        pe_axis=pe_axis,
+    )
+    applied: list[dict[str, Any]] = []
     for spec in injections:
         parts = spec.split(":")
-        kind = parts[0].strip().lower()
-        args = parts[1:]
-
-        if kind == "zero-slice":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            if vol.ndim == 4:
-                vol[:, :, z, 0] = 0.0
-            else:
-                vol[:, :, z] = 0.0
-            gt["injections"].append({"kind": kind, "slice": z})
-
-        elif kind == "corrupt-slice":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            v3 = _view3d()
-            p98 = float(np.percentile(v3, 98))
-            fg_vals = v3[v3 > 0.30 * p98]
-            med = float(np.median(fg_vals)) if fg_vals.size > 0 else p98 * 0.7
-            # Uncorrelated structured corruption preserving foreground intensity so blank check
-            # does not mask it and 2-hop skip-correlation disambiguates it as a corrupted slice.
-            noise_sl = np.abs(rng.normal(med, 0.35 * med, size=v3[:, :, z].shape))
-            mask = v3[:, :, z] > 0.25 * p98
-            v3[:, :, z] = np.where(mask, noise_sl, v3[:, :, z])
-            gt["injections"].append({"kind": kind, "slice": z})
-
-        elif kind == "delete-slice":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            # Delete a small slab or single slice from NIfTI
-            n_del = int(args[1]) if len(args) > 1 else 2
-            keep = [i for i in range(vol.shape[2]) if not (z <= i < z + n_del)]
-            vol = vol[:, :, keep, :] if vol.ndim == 4 else vol[:, :, keep]
-            gt["injections"].append({"kind": kind, "deleted_slices": list(range(z, z + n_del))})
-
-        elif kind == "drop-file":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            gt["dicom_ops"].append({"op": "drop_file", "slice": z})
-            gt["injections"].append({"kind": kind, "slice": z})
-
-        elif kind == "duplicate-pos":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            gt["dicom_ops"].append({"op": "duplicate_pos", "slice": z})
-            gt["injections"].append({"kind": kind, "slice": z})
-
-        elif kind == "duplicate-slice":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            if vol.ndim == 4:
-                vol[:, :, z + 1, 0] = vol[:, :, z, 0]
-            else:
-                vol[:, :, z + 1] = vol[:, :, z]
-            gt["injections"].append({"kind": kind, "slices": [z, z + 1]})
-
-        elif kind == "interleave-drop":
-            factor = float(args[0]) if args else 0.72
-            v3 = _view3d()
-            v3[:, :, 1::2] *= factor
-            gt["injections"].append({"kind": kind, "factor": factor})
-
-        elif kind == "temporal-drop":
-            if vol.ndim != 4:
-                raise ValueError("temporal-drop requires a 4D volume")
-            t = int(args[0]) if len(args) > 0 else 3
-            z = int(args[1]) if len(args) > 1 else vol.shape[2] // 2
-            factor = float(args[2]) if len(args) > 2 else 0.55
-            vol[:, :, z, t] *= factor
-            gt["injections"].append({"kind": kind, "volume": t, "slice": z, "factor": factor})
-
-        elif kind == "truncate-top":
-            n_crop = int(args[0]) if args else vol.shape[2] // 4
-            vol = vol[:, :, :-n_crop, :] if vol.ndim == 4 else vol[:, :, :-n_crop]
-            if isinstance(md.get("SliceTiming"), list):
-                md["SliceTiming"] = md["SliceTiming"][: vol.shape[2]]
-            gt["injections"].append({"kind": kind, "cropped_slices": n_crop})
-
-        elif kind == "local-blur":
-            from scipy import ndimage
-
-            sigma = float(args[0]) if args else 3.0
-            v3 = _view3d()
-            nx, ny, nz = v3.shape
-            # Blur an edge-bearing quadrant (upper-left-anterior)
-            x0, x1 = int(0.15 * nx), int(0.55 * nx)
-            y0, y1 = int(0.15 * ny), int(0.55 * ny)
-            z0, z1 = int(0.25 * nz), int(0.75 * nz)
-            blurred = ndimage.gaussian_filter(v3, sigma=(sigma, sigma, 0.5))
-            v3[x0:x1, y0:y1, z0:z1] = blurred[x0:x1, y0:y1, z0:z1]
-            gt["injections"].append(
-                {"kind": kind, "sigma": sigma, "bbox_vox": [x0, x1, y0, y1, z0, z1]}
-            )
-
-        elif kind == "pe-motion":
-            from scipy import ndimage
-
-            sigma = float(args[0]) if args else 3.0
-            v3 = _view3d()
-            sig_vec = [0.0, 0.0, 0.0]
-            sig_vec[pe_axis] = sigma
-            v3[:] = ndimage.gaussian_filter(v3, sigma=tuple(sig_vec))
-            gt["injections"].append({"kind": kind, "sigma": sigma, "pe_axis": pe_axis})
-
-        elif kind == "signal-void":
-            factor = float(args[0]) if args else 0.18
-            v3 = _view3d()
-            nx, ny, nz = v3.shape
-            xx, yy, zz = np.meshgrid(
-                np.arange(nx, dtype=np.float64),
-                np.arange(ny, dtype=np.float64),
-                np.arange(nz, dtype=np.float64),
-                indexing="ij",
-            )
-            cx, cy, cz = 0.30 * nx, 0.30 * ny, 0.50 * nz
-            rad2 = ((xx - cx) / (0.18 * nx)) ** 2 + ((yy - cy) / (0.18 * ny)) ** 2 + ((zz - cz) / (0.22 * nz)) ** 2
-            atten = 1.0 - (1.0 - factor) * np.exp(-0.5 * rad2)
-            v3 *= atten
-            gt["injections"].append(
-                {"kind": kind, "factor": factor, "center_vox": [round(cx, 1), round(cy, 1), round(cz, 1)]}
-            )
-
-        elif kind == "local-noise":
-            mult = float(args[0]) if args else 4.5
-            v3 = _view3d()
-            nx, ny, nz = v3.shape
-            x0, x1 = int(0.50 * nx), int(0.85 * nx)
-            y0, y1 = int(0.50 * ny), int(0.85 * ny)
-            z0, z1 = int(0.25 * nz), int(0.75 * nz)
-            scale = float(np.percentile(v3, 95)) * 0.02 * mult
-            v3[x0:x1, y0:y1, z0:z1] = np.clip(
-                v3[x0:x1, y0:y1, z0:z1] + rng.normal(0.0, scale, size=(x1 - x0, y1 - y0, z1 - z0)),
-                0.0,
-                None,
-            )
-            gt["injections"].append(
-                {"kind": kind, "mult": mult, "bbox_vox": [x0, x1, y0, y1, z0, z1]}
-            )
-
-        elif kind == "zero-air":
-            v3 = _view3d()
-            thr = float(np.percentile(v3, 95)) * 0.14
-            v3[v3 < thr] = 0.0
-            gt["injections"].append({"kind": kind})
-
-        elif kind == "rf-spike":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            amp = float(args[1]) if len(args) > 1 else 0.14
-            v3 = _view3d()
-            sl = v3[:, :, z]
-            nx, ny = sl.shape
-            yy, xx = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
-            scale = float(np.percentile(v3, 95))
-            # Sinusoidal ripple corresponds to a crisp conjugate k-space spike pair at (ky=11, kx=9)
-            ky, kx = max(6, nx // 5), max(5, ny // 6)
-            stripe = amp * scale * np.cos(2.0 * math.pi * (ky * yy / nx + kx * xx / ny))
-            v3[:, :, z] = np.clip(sl + stripe, 0.0, None)
-            gt["injections"].append({"kind": kind, "slice": z, "ky": ky, "kx": kx, "amp": amp})
-
-        elif kind == "zipper":
-            z = int(args[0]) if args else vol.shape[2] // 2
-            col = int(args[1]) if len(args) > 1 else vol.shape[1] // 2
-            v3 = _view3d()
-            scale = float(np.percentile(v3, 95))
-            v3[:, col, z] += 0.45 * scale
-            gt["injections"].append({"kind": kind, "slice": z, "axis": "col", "index": col})
-
-        elif kind == "pe-ghost":
-            frac = float(args[0]) if args else 0.12
-            v3 = _view3d()
-            nz = v3.shape[2]
-            z0, z1 = max(2, nz // 3), min(nz - 2, (2 * nz) // 3)
-            for z in range(z0, z1):
-                shifted = np.roll(v3[:, :, z], shift=v3.shape[pe_axis] // 2, axis=pe_axis)
-                v3[:, :, z] += frac * shifted
-            gt["injections"].append({"kind": kind, "frac": frac, "slices": [z0, z1], "pe_axis": pe_axis})
-
-        elif kind == "gibbs-ringing":
-            keep = float(args[0]) if args else 0.45
-            v3 = _view3d()
-            nx, ny, nz = v3.shape
-            # Apply strong k-space truncation to a localized slab/region
-            x0, x1 = int(0.15 * nx), int(0.85 * nx)
-            y0, y1 = int(0.15 * ny), int(0.85 * ny)
-            z0, z1 = int(0.25 * nz), int(0.75 * nz)
-            kx_keep = max(4, int(nx * keep / 2.0))
-            ky_keep = max(4, int(ny * keep / 2.0))
-            cx, cy = nx // 2, ny // 2
-            mask_k = np.zeros((nx, ny), dtype=np.float64)
-            mask_k[cx - kx_keep : cx + kx_keep, cy - ky_keep : cy + ky_keep] = 1.0
-            for z in range(z0, z1):
-                f = np.fft.fftshift(np.fft.fft2(v3[:, :, z]))
-                recon = np.real(np.fft.ifft2(np.fft.ifftshift(f * mask_k)))
-                v3[x0:x1, y0:y1, z] = np.clip(recon[x0:x1, y0:y1], 0.0, None)
-            gt["injections"].append({"kind": kind, "keep_frac": keep, "slices": [z0, z1]})
-
-        elif kind == "defaced":
-            # Planar zero-cut across anterior-inferior face touching the volume border
-            v3 = _view3d()
-            nx, ny, nz = v3.shape
-            y_cut = int(0.34 * ny)
-            z_cut = int(0.45 * nz)
-            v3[:, :y_cut, :z_cut] = 0.0
-            gt["injections"].append({"kind": kind, "y_cut": y_cut, "z_cut": z_cut})
-
-        elif kind == "protocol-mismatch":
-            md["RepetitionTime"] = float(md.get("RepetitionTime", 2.3)) * 1.5
-            gt["injections"].append({"kind": kind, "field": "RepetitionTime"})
-
-        else:
+        injection = INJECTIONS.get(parts[0].strip().lower())
+        if injection is None:
             raise ValueError(f"Unknown injection spec: {spec!r}")
+        applied.append(injection.apply(state, parts[1:]))
 
-    return vol, aff, md, gt
+    aff = np.array(affine, dtype=np.float64, copy=True)
+    return state.vol, aff, state.md, {"injections": applied, "dicom_ops": state.dicom_ops}
 
 
 def write_phantom_nifti(

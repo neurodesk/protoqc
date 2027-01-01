@@ -29,6 +29,10 @@ UNCOMPRESSED_TRANSFER_SYNTAXES = {
 }
 
 ENHANCED_MR_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.4.1"
+MR_IMAGE_SOP_CLASS_UIDS = frozenset({"1.2.840.10008.5.1.4.1.1.4", ENHANCED_MR_SOP_CLASS_UID})
+DICOM_FILE_SUFFIXES = frozenset({".dcm", ".dicom", ".ima"})
+# SliceAxisSource values for an axis that nothing declared.
+GUESSED_SLICE_AXIS_SOURCES = ("inferred_geometry", "default")
 
 
 class InputLoadError(RuntimeError):
@@ -89,6 +93,8 @@ class LoadedSeries:
     spatial_affine_scale_mismatch: bool = False
     non_magnitude_component: str | None = None
     sidecar_sources: list[str] = field(default_factory=list)
+    # Files that belong to the input but could not be read, so the series may be incomplete.
+    unreadable_files: list[str] = field(default_factory=list)
 
 
 def get_reference_volume_3d(series: LoadedSeries) -> tuple[np.ndarray, str]:
@@ -418,58 +424,60 @@ def _resolve_nifti_sidecars(
         return ([same_stem] if same_stem.is_file() else []), bids_root, []
     nifti_entities, nifti_suffix = parsed
 
-    # Build directory chain from BIDS root down to logical_dir (least -> most specific)
-    chain: list[Path] = []
-    cur = logical_dir
-    while True:
-        chain.append(cur)
-        if cur == bids_root:
-            break
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    chain.reverse()
-
     discovered: list[Path] = []
     warnings_out: list[str] = []
-    seen: set[str] = set()
-    for d in chain:
+    for rel_dir, matches in _bids_inherited_files(bids_root, logical_dir, nifti_entities, nifti_suffix, ".json"):
+        if len(matches) > 1:
+            names = [m.name for m in matches]
+            warnings_out.append(
+                f"Ambiguous BIDS sidecars in '{rel_dir}' matching {nifti_path.name}: {names}; "
+                "BIDS allows at most one applicable sidecar per directory level (merging in deterministic order)."
+            )
+        discovered.extend(matches)
+
+    if same_stem.is_file() and same_stem not in discovered:
+        discovered.append(same_stem)
+    return discovered, bids_root, warnings_out
+
+
+def _bids_inherited_files(
+    bids_root: Path, leaf_dir: Path, entities: dict[str, str], suffix: str, extension: str
+) -> list[tuple[str, list[Path]]]:
+    """Files that BIDS inheritance applies to an image, per directory from the root down to `leaf_dir`.
+
+    Each item is (directory relative to the root, matches ordered least to most specific).
+    Directories without a match are left out.
+    """
+    chain: list[Path] = []
+    cur = leaf_dir
+    while True:
+        chain.append(cur)
+        if cur == bids_root or cur.parent == cur:
+            break
+        cur = cur.parent
+
+    levels: list[tuple[str, list[Path]]] = []
+    for d in reversed(chain):
         try:
             entries = sorted(d.iterdir(), key=lambda p: p.name)
         except OSError:
             continue
         level_matches: list[tuple[int, str, Path]] = []
         for cand in entries:
-            if not cand.name.endswith(".json") or cand.name in _BIDS_NON_SIDECAR_JSONS:
+            if not cand.name.endswith(extension) or cand.name in _BIDS_NON_SIDECAR_JSONS:
                 continue
             if not cand.is_file():
                 continue
-            cand_parsed = _parse_bids_stem(cand.name[:-5])
+            cand_parsed = _parse_bids_stem(cand.name[: -len(extension)])
             if cand_parsed is None:
                 continue
             cand_entities, cand_suffix = cand_parsed
-            if cand_suffix != nifti_suffix:
-                continue
-            if all(nifti_entities.get(k) == v for k, v in cand_entities.items()):
+            if cand_suffix == suffix and all(entities.get(k) == v for k, v in cand_entities.items()):
                 level_matches.append((len(cand_entities), cand.name, cand))
-        level_matches.sort(key=lambda item: (item[0], item[1]))
-        if len(level_matches) > 1:
-            rel_dir = d.relative_to(bids_root).as_posix() if d != bids_root else "."
-            names = [m[1] for m in level_matches]
-            warnings_out.append(
-                f"Ambiguous BIDS sidecars in '{rel_dir}' matching {nifti_path.name}: {names}; "
-                "BIDS allows at most one applicable sidecar per directory level (merging in deterministic order)."
-            )
-        for _, _, cand in level_matches:
-            key = str(cand)
-            if key not in seen:
-                seen.add(key)
-                discovered.append(cand)
-
-    if same_stem.is_file() and str(same_stem) not in seen:
-        discovered.append(same_stem)
-    return discovered, bids_root, warnings_out
+        if level_matches:
+            rel_dir = d.relative_to(bids_root).as_posix()
+            levels.append((rel_dir, [cand for _, _, cand in sorted(level_matches)]))
+    return levels
 
 
 def _discover_nifti_sidecars(nifti_path: Path, explicit_sidecar: Path | None) -> list[Path]:
@@ -484,19 +492,39 @@ def _discover_nifti_sidecar(nifti_path: Path, explicit_sidecar: Path | None) -> 
     return sidecars[-1] if sidecars else None
 
 
-def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> Path | None:
+def _discover_bval_path(nifti_path: Path, explicit_bval: Path | None) -> tuple[Path | None, list[str]]:
+    """Find the .bval that applies to an image, plus discovery warnings.
+
+    Inside a BIDS dataset this follows the inheritance principle: the most specific
+    matching file from the image's directory up to the root wins. Outside one, only
+    the same-stem sibling counts.
+    """
     if explicit_bval is not None:
         if not explicit_bval.is_file():
             raise InputLoadError(f"bval file not found: {explicit_bval}")
-        return explicit_bval
-    name = nifti_path.name
-    if name.endswith(".nii.gz"):
-        c = nifti_path.with_name(name[:-7] + ".bval")
-    elif name.endswith(".nii"):
-        c = nifti_path.with_suffix(".bval")
-    else:
-        return None
-    return c if c.is_file() else None
+        return explicit_bval, []
+    stem = _nifti_stem(nifti_path.name)
+    if stem is None:
+        return None, []
+    logical_dir = Path(os.path.abspath(str(nifti_path))).parent
+    same_stem = logical_dir / f"{stem}.bval"
+    if same_stem.is_file():
+        return same_stem, []
+    bids_root = _find_bids_root(logical_dir)
+    parsed = _parse_bids_stem(stem)
+    if bids_root is None or parsed is None:
+        return None, []
+    levels = _bids_inherited_files(bids_root, logical_dir, parsed[0], parsed[1], ".bval")
+    if not levels:
+        return None, []
+    rel_dir, matches = levels[-1]
+    warnings_out: list[str] = []
+    if len(matches) > 1:
+        warnings_out.append(
+            f"Ambiguous BIDS .bval files in '{rel_dir}' matching {nifti_path.name}: "
+            f"{[m.name for m in matches]}; using {matches[-1].name}."
+        )
+    return matches[-1], warnings_out
 
 
 def _odd_one_out(values: tuple[float, float, float], rel_tol: float) -> int | None:
@@ -782,7 +810,8 @@ def load_nifti(
     metadata["SliceAxisSource"] = slice_axis_source
     metadata["PhaseEncodeAxisSource"] = pe_axis_source or "unknown"
 
-    bval_file = _discover_bval_path(path, bval_path)
+    bval_file, bval_warnings = _discover_bval_path(path, bval_path)
+    warnings_list.extend(bval_warnings)
     bvals: list[float] | None = None
     if bval_file is not None:
         tokens = bval_file.read_text(encoding="utf-8").split()
@@ -1030,22 +1059,48 @@ def _parse_iop(
     )
 
 
-def _collect_dicom_files(input_path: Path) -> list[Path]:
+def _looks_like_dicom(path: Path) -> bool:
+    """True when a file that pydicom cannot parse was still meant to be DICOM."""
+    if path.suffix.lower() in DICOM_FILE_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as f:
+            head = f.read(133)
+    except OSError:
+        return False
+    if head[128:132] == b"DICM":
+        return True
+    # Cut off inside the 128-byte preamble, which is conventionally all zeros.
+    return len(head) <= 132 and not any(head)
+
+
+def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
+    """For a parsed dataset lacking image tags: True unless it is a genuine non-image object."""
+    sop_class = getattr(ds, "SOPClassUID", None) or getattr(
+        getattr(ds, "file_meta", None), "MediaStorageSOPClassUID", None
+    )
+    return sop_class is None or str(sop_class) in MR_IMAGE_SOP_CLASS_UIDS
+
+
+def _collect_dicom_files(input_path: Path) -> tuple[list[Path], list[Path]]:
+    """Return (parseable DICOM files, files that look like DICOM but cannot be parsed)."""
     if input_path.is_file():
-        return [input_path]
+        return [input_path], []
     if not input_path.is_dir():
         raise InputLoadError(f"Input path not found: {input_path}")
     candidates = sorted(p for p in input_path.rglob("*") if p.is_file() and not p.name.startswith("."))
     dicom_files: list[Path] = []
+    unreadable: list[Path] = []
     for cand in candidates:
         try:
             pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)
             dicom_files.append(cand)
         except Exception:
-            continue
+            if _looks_like_dicom(cand):
+                unreadable.append(cand)
     if not dicom_files:
         raise InputLoadError(f"No readable DICOM files found in {input_path}")
-    return dicom_files
+    return dicom_files, unreadable
 
 
 def _parse_pe_direction_dicom(val: Any) -> int | None:
@@ -1070,7 +1125,8 @@ def load_dicom(
     """Load classic single-frame or Enhanced MR DICOM series preserving raw geometry."""
     if echo_index is not None and (isinstance(echo_index, bool) or not isinstance(echo_index, int) or echo_index < 1):
         raise InputLoadError(f"--echo must be a positive 1-based integer, got {echo_index!r}")
-    files = _collect_dicom_files(path)
+    files, unreadable = _collect_dicom_files(path)
+    incomplete: list[tuple[str | None, Path]] = []  # (SeriesInstanceUID if known, file)
 
     # Pass 1: headers only (avoid decoding PixelData for unselected series)
     series_paths: dict[str, list[Path]] = {}
@@ -1080,6 +1136,8 @@ def load_dicom(
         except Exception as exc:
             raise InputLoadError(f"Failed to read DICOM header {fpath}: {exc}") from exc
         if getattr(hdr, "Rows", None) is None or getattr(hdr, "Columns", None) is None:
+            if _is_incomplete_mr_image(hdr):
+                incomplete.append((getattr(hdr, "SeriesInstanceUID", None), fpath))
             continue
         suid = str(getattr(hdr, "SeriesInstanceUID", "UNKNOWN"))
         series_paths.setdefault(suid, []).append(fpath)
@@ -1119,6 +1177,8 @@ def load_dicom(
         except Exception as exc:
             raise InputLoadError(f"Failed to read DICOM file {fpath}: {exc}") from exc
         if "PixelData" not in ds:
+            if _is_incomplete_mr_image(ds):
+                incomplete.append((selected_uid, fpath))
             continue
         if _is_mosaic_dicom(ds):
             raise InputLoadError(
@@ -2334,6 +2394,17 @@ def load_dicom(
         affine[1, 1] = col_sp
         affine[2, 2] = slice_spacing
 
+    # A file cut off before its SeriesInstanceUID cannot be attributed, so it counts against the
+    # selected series.
+    unreadable += [p for uid, p in incomplete if uid is None or str(uid) == selected_uid]
+    unreadable_names = sorted(p.name for p in unreadable)
+    if unreadable_names:
+        shown = ", ".join(unreadable_names[:3]) + (", ..." if len(unreadable_names) > 3 else "")
+        warnings_list.append(
+            f"{len(unreadable_names)} file(s) in the DICOM input look like DICOM but could not be read "
+            f"({shown}); the series may be incomplete."
+        )
+
     # Extract DICOM protocol metadata strictly from the SELECTED frame/file (after component
     # separation and --echo selection) so discarded PHASE or unselected-echo frames never leak
     # InPlanePhaseEncodingDirection, EchoTimeMs, or other acquisition tags into QC/conformance.
@@ -2438,8 +2509,11 @@ def load_dicom(
         slice_axis = 2
     elif slice_axis != 2:
         raise InputLoadError(
-            f"DICOM series slices are stacked along native axis 2; geometry.slice_axis={slice_axis_spec!r} "
-            "is incompatible with DICOM input (use 'auto', '2', or 'k')."
+            f"geometry.slice_axis (or --slice-axis) {slice_axis_spec!r} is incompatible with DICOM input: "
+            "DICOM slices are always stacked along native axis 2, and axis 0 or 1 describes a NIfTI array. "
+            "For DICOM, draft the profile from the series itself, without --slice-axis: "
+            "protoqc init-profile <dicom_dir> --out study.yaml. Do not reuse a profile drafted from NIfTI, "
+            "because its matrix_shape and voxel_size_mm follow the NIfTI axis order."
         )
     pe_inplane, pe_native = _resolve_pe_axis_inplane(pe_axis_spec, pe_detected, slice_axis)
 
@@ -2503,6 +2577,7 @@ def load_dicom(
         warnings=warnings_list,
         image_sha256=image_sha,
         non_magnitude_component=non_magnitude_component,
+        unreadable_files=unreadable_names,
     )
 
 

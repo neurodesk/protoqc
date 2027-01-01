@@ -12,14 +12,23 @@ from typing import Any
 import nibabel as nib
 import numpy as np
 
-from .io_loader import InputLoadError, LoadedSeries, get_reference_volume_3d, load_series
+from .io_loader import (
+    GUESSED_SLICE_AXIS_SOURCES,
+    InputLoadError,
+    LoadedSeries,
+    get_reference_volume_3d,
+    load_series,
+)
 from .local_qc import assess_local_quality, build_masks
 from .missing_slices import assess_header_missing_slices, assess_image_slices
-from .profile import load_profile, profile_sha256
+from .profile import base_preset_name, load_profile, profile_sha256
 
 REPORT_SCHEMA_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
 TOOL_VERSION = "0.2.0"
+
+# Checks that compare against a calibrated baseline when their mode is 'auto' or 'baseline'.
+BASELINE_CHECKS: tuple[str, ...] = ("local_noise", "local_blur", "local_signal_void", "local_gibbs")
 
 RECOGNIZED_BASELINE_METRICS: frozenset[str] = frozenset(
     {
@@ -608,6 +617,50 @@ def validate_baseline_dict(data: Any, *, min_reference_scans: int = 2) -> dict[s
     return data
 
 
+# Header findings that hold whichever axis the slices run along.
+_AXIS_INDEPENDENT_FINDINGS = frozenset({"singular_spatial_affine", "pixdim_affine_scale_mismatch"})
+
+
+def _withhold_unsupported_checks(
+    series: LoadedSeries, profile: dict[str, Any], checks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Mark checks UNAVAILABLE when the input cannot support their result."""
+    unreadable = series.unreadable_files
+    axis_source = series.metadata.get("SliceAxisSource")
+    withhold_guessed = (
+        profile["geometry"]["slice_axis_fallback"] == "unavailable" and axis_source in GUESSED_SLICE_AXIS_SOURCES
+    )
+    slice_check_ids = {m["id"] for m in METRIC_CATALOG if m["category"] == "missing_slices"}
+    out: list[dict[str, Any]] = []
+    for chk in checks:
+        if (
+            withhold_guessed
+            and chk["id"] in slice_check_ids
+            and chk["status"] != "skipped"
+            and not any(f.get("kind") in _AXIS_INDEPENDENT_FINDINGS for f in chk["findings"])
+        ):
+            chk = {
+                "id": chk["id"],
+                "status": "unavailable",
+                "severity": chk["severity"],
+                "message": (
+                    f"Slice axis was not declared (source: {axis_source}) and "
+                    "geometry.slice_axis_fallback is 'unavailable'. Set geometry.slice_axis."
+                ),
+                "value": None,
+                "findings": [],
+            }
+        if unreadable and chk["id"] == "missing_slice_header" and chk["status"] != "fail":
+            chk = {
+                **chk,
+                "status": "unavailable",
+                "message": f"Series completeness is unknown: {len(unreadable)} DICOM file(s) could not be read.",
+                "findings": chk["findings"] + [{"kind": "unreadable_files", "files": unreadable}],
+            }
+        out.append(chk)
+    return out
+
+
 def assess(
     series: LoadedSeries,
     profile: dict[str, Any],
@@ -641,7 +694,7 @@ def assess(
         any_base_mode = any(
             profile["checks"][cname].get("enabled", False)
             and profile["checks"][cname].get("mode") in ("auto", "baseline")
-            for cname in ("local_noise", "local_blur", "local_signal_void", "local_gibbs")
+            for cname in BASELINE_CHECKS
             if cname in profile["checks"]
         )
         if not any_base_mode:
@@ -671,7 +724,9 @@ def assess(
     for idx, row in enumerate(slice_rows):
         row["pe_ghost_diff"] = ghost_sl[idx] if idx < len(ghost_sl) else None
 
-    all_checks = [acq_check, header_check] + slice_checks + local_checks
+    all_checks = _withhold_unsupported_checks(
+        series, profile, [acq_check, header_check] + slice_checks + local_checks
+    )
 
     n_fail = sum(1 for c in all_checks if c["status"] == "fail")
     n_warn = sum(1 for c in all_checks if c["status"] == "warn")
@@ -820,6 +875,16 @@ def assess_path(
         series_uid=series_uid,
         echo_index=echo_index,
     )
+    is_diffusion_run = (
+        base_preset_name(profile_path, preset) == "dwi-4d"
+        or profile["name"] == "dwi-4d"
+        or series.source_label.split(".")[0].split("_")[-1] == "dwi"
+    )
+    if is_diffusion_run and series.bvals is None and series.data.ndim == 4 and series.data.shape[3] > 1:
+        series.warnings.append(
+            f"Diffusion run with {series.data.shape[3]} volumes has no b-values, so all volumes are "
+            "treated as one shell. Pass --bval or put the .bval file next to the image."
+        )
     ext_mask = None
     mask_sha = None
     mpath = mask_path or profile["mask"].get("file")

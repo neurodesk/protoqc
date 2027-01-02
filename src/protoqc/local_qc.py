@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -497,6 +497,55 @@ def _paint_tile_map(
     return out
 
 
+_IMMERKAER_KERNEL = np.asarray([[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]], dtype=np.float64) / 6.0
+
+
+def _immerkaer_abs(vol: np.ndarray) -> np.ndarray:
+    """Absolute Immerkaer noise-filter response of each slice."""
+    out = np.zeros_like(vol, dtype=np.float64)
+    for z in range(vol.shape[2]):
+        out[:, :, z] = np.abs(ndimage.convolve(vol[:, :, z], _IMMERKAER_KERNEL, mode="reflect"))
+    return out
+
+
+def _sobel_gradients(sl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """In-plane Sobel gradients of a slice along axis 0 and axis 1."""
+    return ndimage.sobel(sl, axis=0, mode="reflect") / 8.0, ndimage.sobel(sl, axis=1, mode="reflect") / 8.0
+
+
+def _distance_planes(mask: np.ndarray, sampling: Sequence[float]) -> Iterator[np.ndarray]:
+    """Yield ``ndimage.distance_transform_edt(mask, sampling)`` one axis-0 plane at a time.
+
+    SciPy turns the nearest-background indices into distances through a float64 array of shape
+    (3, *mask.shape). Applying its formula to one plane at a time gives the same bits in about a
+    quarter of the memory.
+    """
+    nearest = ndimage.distance_transform_edt(mask, sampling=sampling, return_distances=False, return_indices=True)
+    rows, cols = np.ogrid[: mask.shape[1], : mask.shape[2]]
+    for i in range(mask.shape[0]):
+        total = np.zeros(mask.shape[1:], dtype=np.float64)
+        for ax, here in enumerate((i, rows, cols)):
+            delta = (nearest[ax, i] - here).astype(np.float64) * float(sampling[ax])
+            total += delta * delta
+        yield np.sqrt(total)
+
+
+def _distance_to_background(mask: np.ndarray, sampling: Sequence[float]) -> np.ndarray:
+    """``ndimage.distance_transform_edt(mask, sampling)`` for a 3D mask, with a lower memory peak."""
+    out = np.empty(mask.shape, dtype=np.float64)
+    for i, plane in enumerate(_distance_planes(mask, sampling)):
+        out[i] = plane
+    return out
+
+
+def _farther_than(mask: np.ndarray, sampling: Sequence[float], radius: float) -> np.ndarray:
+    """``ndimage.distance_transform_edt(mask, sampling) > radius`` without holding the distances."""
+    out = np.empty(mask.shape, dtype=bool)
+    for i, plane in enumerate(_distance_planes(mask, sampling)):
+        out[i] = plane > radius
+    return out
+
+
 def _edge_rise_width_2d(sl_s: np.ndarray, gx: np.ndarray, gy: np.ndarray, edge_mask: np.ndarray) -> float:
     """Deterministic Marziliano-style edge rise width (voxels) along dominant smoothed gradient axis."""
     ys, xs = np.where(edge_mask)
@@ -577,6 +626,51 @@ def _midband_hfer_2d(patch2d: np.ndarray) -> float:
         return np.nan
     num = float(np.sum(spec[(rr >= 0.15) & (rr <= 0.35)]))
     return float(num / denom)
+
+
+_GIBBS_PROFILE_PX = 6
+_GIBBS_MIN_STEP = 0.08
+
+
+def _profile_oscillation(profiles: np.ndarray, step: np.ndarray) -> np.ndarray:
+    """Oscillation of each row of ``profiles`` beyond its net change, relative to the edge ``step``."""
+    d1 = np.diff(profiles, axis=1)
+    excess = np.sum(np.abs(d1), axis=1) - np.abs(profiles[:, -1] - profiles[:, 0])
+    alternates = (np.max(d1, axis=1) > 0.0) & (np.min(d1, axis=1) < 0.0)
+    return np.where(alternates & (excess > 0.0), excess / (2.0 * step), 0.0)
+
+
+def _gibbs_index_map(vol_norm: np.ndarray, eval_mask: np.ndarray, edge_thr: float) -> np.ndarray:
+    """Gibbs oscillation index at strong axis-aligned in-plane edges, NaN elsewhere.
+
+    At each edge, the 6 voxels on either side along the edge normal are compared with the edge
+    step, and the side that oscillates less counts.
+    """
+    out = np.full(vol_norm.shape, np.nan, dtype=np.float64)
+    margin = _GIBBS_PROFILE_PX + 1
+    offsets = np.arange(1, _GIBBS_PROFILE_PX + 1)
+    for z in range(vol_norm.shape[2]):
+        # Neighbours of a slice are far apart in the volume, so a contiguous copy is faster.
+        sl = np.ascontiguousarray(vol_norm[:, :, z])
+        mask = np.ascontiguousarray(eval_mask[:, :, z])
+        gx, gy = (np.abs(g) for g in _sobel_gradients(sl))
+        # The edge normal runs along axis 0 of each of these views.
+        for img, edges, dest in (
+            (sl, mask & (gx >= edge_thr) & (gx > 2.0 * gy), out[:, :, z]),
+            (sl.T, (mask & (gy >= edge_thr) & (gy > 2.0 * gx)).T, out[:, :, z].T),
+        ):
+            edges[:margin] = False
+            edges[max(img.shape[0] - margin, 0) :] = False
+            r, c = np.nonzero(edges)
+            step = np.abs(img[r + 1, c] - img[r - 1, c])
+            keep = step >= _GIBBS_MIN_STEP
+            r, c, step = r[keep], c[keep], step[keep]
+            if r.size == 0:
+                continue
+            ahead = _profile_oscillation(img[r[:, None] + offsets, c[:, None]], step)
+            behind = _profile_oscillation(img[r[:, None] - offsets, c[:, None]], step)
+            dest[r, c] = np.minimum(ahead, behind)
+    return out
 
 
 def _valid_stat_entry(entry: Any, min_count: int) -> tuple[float, float] | None:
@@ -787,9 +881,13 @@ def assess_local_quality(
     profile: dict[str, Any],
     baseline: dict[str, Any] | None = None,
     *,
+    compute_maps: bool = True,
     _ref_vol: tuple[np.ndarray, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, np.ndarray], dict[str, Any]]:
-    """Run all spatially localised deterministic quality checks."""
+    """Run all spatially localised deterministic quality checks.
+
+    With ``compute_maps=False`` the returned map dictionary is empty and no map volume is allocated.
+    """
     data_sl = _orient_slice_last(series.data, series.slice_axis)
     vol_nat, ref_vol_desc = _ref_vol if _ref_vol is not None else get_reference_volume_3d(series)
     vol_sl = _orient_slice_last(vol_nat, series.slice_axis)
@@ -833,22 +931,10 @@ def assess_local_quality(
     alpha = float(profile["tiling"]["bonferroni_alpha"])
     n_tiles = len(tiles)
 
-    # Precompute per-slice Immerkaer noise filter and Sobel gradients (native in-plane coords)
-    immerkaer_kernel = np.asarray(
-        [[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]], dtype=np.float64
-    ) / 6.0
-    imm_abs = np.zeros_like(vol_norm, dtype=np.float64)
-    gx_arr = np.zeros_like(vol_norm, dtype=np.float64)
-    gy_arr = np.zeros_like(vol_norm, dtype=np.float64)
+    # Working volumes are full-size float64, so each check deletes its own once it is done.
     gmag_arr = np.zeros_like(vol_norm, dtype=np.float64)
     for z in range(nz):
-        sl = vol_norm[:, :, z]
-        imm_abs[:, :, z] = np.abs(ndimage.convolve(sl, immerkaer_kernel, mode="reflect"))
-        gx = ndimage.sobel(sl, axis=0, mode="reflect") / 8.0
-        gy = ndimage.sobel(sl, axis=1, mode="reflect") / 8.0
-        gx_arr[:, :, z] = gx
-        gy_arr[:, :, z] = gy
-        gmag_arr[:, :, z] = np.hypot(gx, gy)
+        gmag_arr[:, :, z] = np.hypot(*_sobel_gradients(vol_norm[:, :, z]))
 
     fg_gmag = gmag_arr[eval_sl]
     gibbs_edge_thr = float(np.percentile(fg_gmag, float(profile["checks"]["local_gibbs"]["edge_percentile"]))) if fg_gmag.size > 0 else 0.0
@@ -872,15 +958,16 @@ def assess_local_quality(
                 pair_cands = [t for t in pair_cands if series.echo_group_ids[t] == min_eg]
         pair: tuple[int, int] | None = (pair_cands[0], pair_cands[1]) if len(pair_cands) >= 2 else None
         if pair is not None:
-            v0 = data_sl[:, :, :, pair[0]] / scan_scale
-            v1 = data_sl[:, :, :, pair[1]] / scan_scale
-            diff = (v0 - v1)[eval_sl] / math.sqrt(2.0)
+            v0 = data_sl[:, :, :, pair[0]][eval_sl] / scan_scale
+            v1 = data_sl[:, :, :, pair[1]][eval_sl] / scan_scale
+            diff = (v0 - v1) / math.sqrt(2.0)
             diff = diff[np.isfinite(diff)]
             if diff.size >= 16:
                 _, repeat_diff_noise_global = _robust_med_sigma(diff, floor=1e-9)
 
     checks_out: list[dict[str, Any]] = []
     maps_sl: dict[str, np.ndarray] = {}
+    tile_maps: dict[str, dict[int, float]] = {}  # painted onto the voxel grid after the last check
     tile_records: dict[int, dict[str, Any]] = {
         t.tile_id: {
             "tile_id": t.tile_id,
@@ -965,13 +1052,11 @@ def assess_local_quality(
             imm_stack: list[np.ndarray] = []
             for t_idx in noise_vol_idx:
                 vt_norm = np.where(np.isfinite(data_sl[:, :, :, t_idx]), data_sl[:, :, :, t_idx] / scan_scale, 0.0)
-                imm_v = np.zeros_like(vol_norm, dtype=np.float64)
-                for z in range(nz):
-                    imm_v[:, :, z] = np.abs(ndimage.convolve(vt_norm[:, :, z], immerkaer_kernel, mode="reflect"))
-                imm_stack.append(imm_v)
+                imm_stack.append(_immerkaer_abs(vt_norm))
+            del vt_norm
             noise_source_desc = f"single_vol_median({noise_vol_idx})"
         else:
-            imm_stack = [imm_abs]
+            imm_stack = [_immerkaer_abs(vol_norm)]
             noise_vol_idx = [0]
             noise_source_desc = "vol_0"
 
@@ -1033,6 +1118,7 @@ def assess_local_quality(
             tile_log_noise_proxy.clear()
             tile_snr.clear()
             _compute_tile_sigmas(rim_excl_1, min_interior_frac=0.0, allow_rim_fallback=True)
+        del imm_stack, rim_excl_1, rim_excl_2
 
         sig_arr = np.asarray(list(tile_sigma.values()), dtype=np.float64)
         med_sigma = max(float(np.median(sig_arr)) if sig_arr.size > 0 else 1e-6, 1e-6)
@@ -1115,8 +1201,8 @@ def assess_local_quality(
             "large_patch_min_log_ratio": round(large_patch_min_lr, 3),
             "large_patch_min_tiles": large_patch_min_cl,
         }
-        maps_sl["local_noise_log_ratio"] = _paint_tile_map(vol_sl.shape, tiles, tile_noise_log)
-        maps_sl["local_snr"] = _paint_tile_map(vol_sl.shape, tiles, tile_snr)
+        tile_maps["local_noise_log_ratio"] = tile_noise_log
+        tile_maps["local_snr"] = tile_snr
 
         air_summary: dict[str, Any] = {
             "has_air_background": has_air,
@@ -1135,6 +1221,7 @@ def assess_local_quality(
             air_sigma = float(np.std(bg_vals) / math.sqrt((4.0 - math.pi) / 2.0))
             air_summary["air_sigma_rayleigh"] = round(air_sigma, 6)
             air_summary["global_air_snr"] = round(float(np.median(air_vol[fg_sl]) / max(air_sigma, 1e-6)), 3)
+            del air_vol, bg_nz, bg_vals
         if repeat_diff_noise_global is not None:
             air_summary["repeat_diff_sigma"] = round(repeat_diff_noise_global, 6)
 
@@ -1212,6 +1299,8 @@ def assess_local_quality(
             {"id": "local_noise", "status": "skipped", "severity": cfg_noise["severity"], "message": "Disabled.", "value": None, "findings": []}
         )
 
+    del gmag_arr
+
     # =========================================================================
     # 2. Localised (and baseline-calibrated global) blur / sharpness / PE motion
     # =========================================================================
@@ -1240,8 +1329,6 @@ def assess_local_quality(
         # Two-scale Parseval sharpness ratio: sum(|grad(G_0.4 * I)|^2) / sum(|grad(G_1.2 * I)|^2)
         # masked to eval_hull_sl so excluded ROIs and distant air never leak into tile sums.
         sl_fine_arr = np.zeros_like(vol_norm, dtype=np.float64)
-        gmag_fine = np.zeros_like(vol_norm, dtype=np.float64)
-        gmag_coarse = np.zeros_like(vol_norm, dtype=np.float64)
         gxf_arr = np.zeros_like(vol_norm, dtype=np.float64)
         gyf_arr = np.zeros_like(vol_norm, dtype=np.float64)
         gxc_arr = np.zeros_like(vol_norm, dtype=np.float64)
@@ -1252,25 +1339,19 @@ def assess_local_quality(
             # do not cancel in the coarse denominator while strictly decreasing with blur sigma -> inf.
             sl_f = ndimage.gaussian_filter(vol_norm[:, :, z], sigma=0.4, mode="reflect")
             sl_fine_arr[:, :, z] = sl_f
-            gxf = ndimage.sobel(sl_f, axis=0, mode="reflect") / 8.0
-            gyf = ndimage.sobel(sl_f, axis=1, mode="reflect") / 8.0
+            gxf, gyf = _sobel_gradients(sl_f)
             gxf_arr[:, :, z] = gxf
             gyf_arr[:, :, z] = gyf
-            gmag_fine[:, :, z] = np.hypot(gxf, gyf)
 
             sl_c = ndimage.gaussian_filter(vol_norm[:, :, z], sigma=1.2, mode="reflect")
-            gxc = ndimage.sobel(sl_c, axis=0, mode="reflect") / 8.0
-            gyc = ndimage.sobel(sl_c, axis=1, mode="reflect") / 8.0
+            gxc, gyc = _sobel_gradients(sl_c)
             gxc_arr[:, :, z] = gxc
             gyc_arr[:, :, z] = gyc
-            gmag_coarse[:, :, z] = np.hypot(gxc, gyc)
 
             # Macro-scale gradient (sigma=4.0) survives severe blur (sigma=5-8) so heavily blurred
             # foreground tiles remain eligible rather than dropping out of evaluation.
             sl_m = ndimage.gaussian_filter(vol_norm[:, :, z], sigma=4.0, mode="reflect")
-            gxm = ndimage.sobel(sl_m, axis=0, mode="reflect") / 8.0
-            gym = ndimage.sobel(sl_m, axis=1, mode="reflect") / 8.0
-            gmag_macro[:, :, z] = np.hypot(gxm, gym)
+            gmag_macro[:, :, z] = np.hypot(*_sobel_gradients(sl_m))
 
         # Dilate eval_hull_sl by 2 voxels in-plane (minus excluded ROIs / defaced cuts) so
         # outer-skin fine (sigma=0.4) and coarse (sigma=1.2) gradient peaks are captured symmetrically.
@@ -1280,9 +1361,8 @@ def assess_local_quality(
                 blur_eval_mask[:, :, z] = ndimage.binary_dilation(eval_hull_sl[:, :, z], iterations=2)
         blur_eval_mask &= ~excl_sl
         if np.any(auto_zero_cut_sl):
-            cut_blur_excl = ndimage.binary_dilation(auto_zero_cut_sl, iterations=3)
-            blur_eval_mask &= ~cut_blur_excl
-        fg_gc = gmag_coarse[eval_sl]
+            blur_eval_mask &= ~ndimage.binary_dilation(auto_zero_cut_sl, iterations=3)
+        fg_gc = np.hypot(gxc_arr[eval_sl], gyc_arr[eval_sl])
         coarse_thr = float(np.percentile(fg_gc, 75.0)) if fg_gc.size > 0 else 0.0
         fg_gm = gmag_macro[eval_sl]
         macro_thr = float(np.percentile(fg_gm, 50.0)) if fg_gm.size > 0 else 0.0
@@ -1291,8 +1371,7 @@ def assess_local_quality(
             x0, x1, y0, y1, z0, z1 = t.sl_bounds
             sub_m = eval_sl[x0:x1, y0:y1, z0:z1]
             sub_bm = blur_eval_mask[x0:x1, y0:y1, z0:z1]
-            sub_gf = gmag_fine[x0:x1, y0:y1, z0:z1]
-            sub_gc = gmag_coarse[x0:x1, y0:y1, z0:z1]
+            sub_gc = np.hypot(gxc_arr[x0:x1, y0:y1, z0:z1], gyc_arr[x0:x1, y0:y1, z0:z1])
             sub_gm = gmag_macro[x0:x1, y0:y1, z0:z1]
 
             coarse_edges = sub_m & (sub_gc > coarse_thr) & (sub_gc > 1e-4)
@@ -1310,6 +1389,7 @@ def assess_local_quality(
             if denom_gc < 1e-10:
                 continue
 
+            sub_gf = np.hypot(gxf_arr[x0:x1, y0:y1, z0:z1], gyf_arr[x0:x1, y0:y1, z0:z1])
             sharpness = float(np.sum(sub_gf[sub_bm] ** 2) / denom_gc)
             tile_tenengrad[t.tile_id] = sharpness
             tile_records[t.tile_id]["tenengrad"] = round(sharpness, 6)
@@ -1342,6 +1422,9 @@ def assess_local_quality(
                 aniso = float(math.log(max(s_ro, 1e-12) / max(s_pe, 1e-12)))
                 tile_pe_aniso[t.tile_id] = aniso
                 tile_records[t.tile_id]["pe_ro_anisotropy"] = round(aniso, 4)
+
+        del sl_fine_arr, gmag_macro, gxf_arr, gyf_arr, gxc_arr, gyc_arr, blur_eval_mask
+        sub_bm = sub_gm = None  # views that keep those volumes alive
 
         n_elig = len(tile_tenengrad)
         blur_warn_flagged: list[tuple[TileSpec, float, float]] = []
@@ -1455,6 +1538,9 @@ def assess_local_quality(
                     efc_denom = math.sqrt(float(n_efc)) * 0.5 * math.log(float(n_efc))
                     if efc_denom > 1e-12:
                         global_efc = float(efc_raw / efc_denom)
+                    del p_efc
+                del pos
+            del abs_v
 
         # Air-background motion energy:
         # (a) Axis-free single-axis head-shadow ratio (works WITHOUT a baseline on non-zero air):
@@ -1569,7 +1655,7 @@ def assess_local_quality(
                         }
                     )
 
-        maps_sl["local_blur_drop"] = _paint_tile_map(vol_sl.shape, tiles, tile_blur_score)
+        tile_maps["local_blur_drop"] = tile_blur_score
 
         if cfg_blur["mode"] == "baseline" and not baseline_applied:
             checks_out.append(
@@ -1748,13 +1834,14 @@ def assess_local_quality(
             if np.any(eval_hull_sl):
                 pad_cl = [min(int(math.ceil(cl_r_mm / max(d_ax, 0.25))) + 1, 36) for d_ax in (dx, dy, dz)]
                 hsl_p = np.pad(eval_hull_sl, [(p, p) for p in pad_cl], mode="constant", constant_values=False)
-                dil_3d = ndimage.distance_transform_edt(~hsl_p, sampling=(dx, dy, dz)) <= cl_r_mm
-                cl_3d = ndimage.distance_transform_edt(dil_3d, sampling=(dx, dy, dz)) > (cl_r_mm + 0.5 * er_mm)
+                dil_3d = ~_farther_than(~hsl_p, (dx, dy, dz), cl_r_mm)
+                cl_3d = _farther_than(dil_3d, (dx, dy, dz), cl_r_mm + 0.5 * er_mm)
                 hsl_in_cl = cl_3d[
                     pad_cl[0] : pad_cl[0] + nx,
                     pad_cl[1] : pad_cl[1] + ny,
                     pad_cl[2] : pad_cl[2] + nz,
-                ]
+                ].copy()
+                del hsl_p, dil_3d, cl_3d
             else:
                 hsl_in_cl = np.zeros_like(eval_hull_sl, dtype=bool)
         hsl_in_cl &= (~excl_sl) & (~auto_zero_cut_sl) & (~active_cut_faces)
@@ -1762,17 +1849,20 @@ def assess_local_quality(
         if not np.any(void_dom):
             void_dom = eval_hull_sl
 
-        def _compute_rel_field(domain_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        def _compute_rel_field(domain_mask: np.ndarray) -> np.ndarray:
+            # In place where possible: this runs on up to four full-size float64 volumes.
             dom_f_l = domain_mask.astype(np.float64)
-            num_f_l = ndimage.gaussian_filter(vol_norm * dom_f_l, sigma=sig_vox, mode="nearest")
+            field_l = ndimage.gaussian_filter(vol_norm * dom_f_l, sigma=sig_vox, mode="nearest")
             den_f_l = ndimage.gaussian_filter(dom_f_l, sigma=sig_vox, mode="nearest")
-            sf_l = np.where(domain_mask & (den_f_l > 1e-6), num_f_l / np.maximum(den_f_l, 1e-6), 0.0)
-            rv_l = sf_l[eval_sl & (sf_l > 0)]
-            rm_l = max(float(np.median(rv_l)) if rv_l.size > 0 else 1.0, 1e-6)
-            rf_l = np.where(domain_mask, sf_l / rm_l, 0.0)
-            return sf_l, rf_l
+            del dom_f_l
+            outside_l = ~(domain_mask & (den_f_l > 1e-6))
+            field_l /= np.maximum(den_f_l, 1e-6, out=den_f_l)
+            field_l[outside_l] = 0.0
+            rv_l = field_l[eval_sl & (field_l > 0)]
+            field_l /= max(float(np.median(rv_l)) if rv_l.size > 0 else 1.0, 1e-6)
+            return field_l
 
-        smooth_field, rel_field = _compute_rel_field(void_dom)
+        rel_field = _compute_rel_field(void_dom)
 
         # Pass-2 attenuated-halo core recovery: recover dead zeroed/near-zero cores inside
         # bridged peripheral void notches (border < 0.58, >= 65%) and deep interior cavities
@@ -1811,9 +1901,10 @@ def assess_local_quality(
                             void_dom[s0, s1, s2] |= comp_d
                             recovered_any = True
             if recovered_any:
-                smooth_field, rel_field = _compute_rel_field(void_dom)
+                rel_field = _compute_rel_field(void_dom)
 
-        maps_sl["local_relative_field"] = rel_field
+        if compute_maps:
+            maps_sl["local_relative_field"] = rel_field
 
         rf_fg = rel_field[eval_sl & (rel_field > 0)]
         bias_ratio = float(np.percentile(rf_fg, 95.0) / max(float(np.percentile(rf_fg, 5.0)), 1e-4)) if rf_fg.size >= 16 else 1.0
@@ -1882,7 +1973,7 @@ def assess_local_quality(
                     axis=2,
                 )
             else:
-                edt_v = ndimage.distance_transform_edt(vmask, sampling=(dx, dy, dz))
+                edt_v = _distance_to_background(vmask, (dx, dy, dz))
             out: list[dict[str, Any]] = []
             objs = ndimage.find_objects(labeled)
             for cid, slc in enumerate(objs, start=1):
@@ -1982,7 +2073,7 @@ def assess_local_quality(
             )
         if np.any(enclosed_holes):
             min_total_vol_mm3 = max(4000.0, float(cfg_void["min_void_volume_mm3"]), 0.005 * fg_vol_mm3)
-            enc_edt = ndimage.distance_transform_edt(enclosed_holes, sampling=(dx, dy, dz))
+            enc_edt = _distance_to_background(enclosed_holes, (dx, dy, dz))
             enc_lbl, enc_n = ndimage.label(enclosed_holes)
             if enc_n > 0:
                 enc_objs = ndimage.find_objects(enc_lbl)
@@ -2020,8 +2111,11 @@ def assess_local_quality(
                             "slices": sorted({int(z) for z in pts_e[:, 2]}),
                         }
                     )
+            del enc_edt, enc_lbl
 
         warn_voids_raw = _extract_voids(void_warn_mask, "warn")
+        del rel_field, neck_levels, void_dom, void_warn_mask, void_fail_mask, hull_boundary
+        del hsl_inner, hsl_in_cl, active_cut_faces, cut_contact_sl, dark_pockets, enclosed_holes, fin_sl
         # If a large contiguous void (>= 2x min_vol_mm3) drops deeply below void_ratio_fail
         # (min_rel_field < min(void_ratio_fail, 0.305)) over >= 8 voxels, promote it to fail
         # even when its dead zeroed core eroded outside body_hull (monotone deep voids).
@@ -2136,8 +2230,9 @@ def assess_local_quality(
     # =========================================================================
     cfg_spike = profile["checks"]["rf_spike"]
     spike_findings: list[dict[str, Any]] = []
-    spike_map_sl = np.zeros_like(vol_norm, dtype=np.float64)
     if cfg_spike["enabled"] and nx >= 16 and ny >= 16:
+        if compute_maps:
+            maps_sl["local_rf_spike_energy"] = np.zeros_like(vol_norm, dtype=np.float64)
         dc_frac = float(cfg_spike["dc_exclude_frac"])
         med_k = max(3, int(cfg_spike["median_kernel"]) | 1)
         warn_pr = float(cfg_spike["warn_power_ratio"])
@@ -2326,11 +2421,11 @@ def assess_local_quality(
                         if data_sl.ndim == 4:
                             finding["volume"] = t
                         spike_findings.append(finding)
-                if kept_on_slice > 0:
+                if compute_maps:
                     recon = np.abs(np.fft.ifft2(np.fft.ifftshift(spike_fft))) / fft_norm
-                    spike_map_sl[:, :, z] = np.maximum(spike_map_sl[:, :, z], recon)
+                    energy = maps_sl["local_rf_spike_energy"][:, :, z]
+                    np.maximum(energy, recon, out=energy)
 
-        maps_sl["local_rf_spike_energy"] = spike_map_sl
         spike_findings.sort(
             key=lambda f: (
                 0 if f["level"] == "fail" else 1,
@@ -2765,47 +2860,7 @@ def assess_local_quality(
     elif cfg_gibbs["enabled"] and n_tiles > 0:
         use_base = _use_baseline(cfg_gibbs["mode"], baseline)
 
-        def _profile_gibbs(prof: np.ndarray, step_h: float) -> float:
-            d1 = np.diff(prof)
-            if d1.size < 3:
-                return 0.0
-            tv = float(np.sum(np.abs(d1)))
-            net = abs(float(prof[-1] - prof[0]))
-            osc_excess = max(0.0, tv - net)
-            if float(np.max(d1)) > 0.0 and float(np.min(d1)) < 0.0:
-                return float(osc_excess / (2.0 * step_h))
-            return 0.0
-
-        gibbs_vox = np.full(vol_norm.shape, np.nan, dtype=np.float64)
-        for z in range(nz):
-            sl = vol_norm[:, :, z]
-            gx = gx_arr[:, :, z]
-            gy = gy_arr[:, :, z]
-            m2 = eval_sl[:, :, z]
-            e_r = m2 & (np.abs(gx) >= gibbs_edge_thr) & (np.abs(gx) > 2.0 * np.abs(gy))
-            rs, cs = np.where(e_r)
-            for r, c in zip(rs, cs):
-                if r < 7 or r >= nx - 7:
-                    continue
-                step_h = abs(float(sl[r + 1, c] - sl[r - 1, c]))
-                if step_h < 0.08:
-                    continue
-                side_pos = sl[r + 1 : r + 7, c]
-                side_neg = sl[r - 1 : r - 7 : -1, c]
-                gibbs_vox[r, c, z] = min(_profile_gibbs(side_pos, step_h), _profile_gibbs(side_neg, step_h))
-
-            e_c = m2 & (np.abs(gy) >= gibbs_edge_thr) & (np.abs(gy) > 2.0 * np.abs(gx))
-            rs, cs = np.where(e_c)
-            for r, c in zip(rs, cs):
-                if c < 7 or c >= ny - 7:
-                    continue
-                step_h = abs(float(sl[r, c + 1] - sl[r, c - 1]))
-                if step_h < 0.08:
-                    continue
-                side_pos = sl[r, c + 1 : c + 7]
-                side_neg = sl[r, c - 1 : c - 7 : -1]
-                gibbs_vox[r, c, z] = min(_profile_gibbs(side_pos, step_h), _profile_gibbs(side_neg, step_h))
-
+        gibbs_vox = _gibbs_index_map(vol_norm, eval_sl, gibbs_edge_thr)
         for t in tiles:
             x0, x1, y0, y1, z0, z1 = t.sl_bounds
             sub = gibbs_vox[x0:x1, y0:y1, z0:z1]
@@ -2814,6 +2869,7 @@ def assess_local_quality(
                 val = float(np.median(fin))
                 tile_gibbs[t.tile_id] = val
                 tile_records[t.tile_id]["gibbs_index"] = round(val, 5)
+        del gibbs_vox
 
         if tile_gibbs:
             g_arr = np.asarray(list(tile_gibbs.values()), dtype=np.float64)
@@ -2855,7 +2911,7 @@ def assess_local_quality(
 
             fail_cl = _connected_tile_clusters(g_fail, is_2d=is_2d, min_cluster_tiles=min_cl)
             warn_cl = _connected_tile_clusters(g_warn, is_2d=is_2d, min_cluster_tiles=min_cl)
-            maps_sl["local_gibbs_index"] = _paint_tile_map(vol_sl.shape, tiles, tile_gibbs)
+            tile_maps["local_gibbs_index"] = tile_gibbs
             max_g = float(np.max(g_arr))
             gibbs_thr_summary = {
                 "warn_index": warn_idx,
@@ -2939,9 +2995,13 @@ def assess_local_quality(
             {"id": "local_gibbs", "status": "skipped", "severity": cfg_gibbs["severity"], "message": "Disabled.", "value": None, "findings": []}
         )
 
-    native_maps = {name: _unorient_slice_last(arr, series.slice_axis) for name, arr in maps_sl.items()}
-    native_maps["foreground_mask"] = masks["fg_mask"].astype(np.uint8)
-    native_maps["eval_availability_mask"] = masks["eval_mask"].astype(np.uint8)
+    native_maps: dict[str, np.ndarray] = {}
+    if compute_maps:
+        for name, tile_values in tile_maps.items():
+            maps_sl[name] = _paint_tile_map(vol_sl.shape, tiles, tile_values)
+        native_maps = {name: _unorient_slice_last(arr, series.slice_axis) for name, arr in maps_sl.items()}
+        native_maps["foreground_mask"] = masks["fg_mask"].astype(np.uint8)
+        native_maps["eval_availability_mask"] = masks["eval_mask"].astype(np.uint8)
 
     tile_rows = [tile_records[tid] for tid in sorted(tile_records.keys())]
     extra_summary = {

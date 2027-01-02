@@ -17,6 +17,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -24,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 S3 = "https://s3.amazonaws.com/openneuro.org"
+# Seconds without any data before a download fails.
+HTTP_TIMEOUT_S = 60
 FLANKER_SUBJECTS = ("01", "02", "03", "04", "05", "06", "07", "08")
 
 PROFILES = {
@@ -106,6 +109,15 @@ def data_dir() -> Path:
     return Path(os.environ.get("PROTOQC_REALDATA_DIR", ".realdata")).resolve()
 
 
+def _download(url: str, dest: Path) -> None:
+    with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as resp, dest.open("wb") as f:
+        shutil.copyfileobj(resp, f)
+        expected = resp.headers.get("Content-Length")
+    size = dest.stat().st_size
+    if expected is not None and size != int(expected):
+        raise OSError(f"Incomplete download of {url}: got {size} of {expected} bytes")
+
+
 def fetch(cases: list[Case]) -> None:
     root = data_dir()
     for rel in sorted({c.scan for c in cases} | set(SUPPORT_FILES)):
@@ -115,7 +127,7 @@ def fetch(cases: list[Case]) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         print(f"fetch {rel}", flush=True)
         tmp = dest.with_name(dest.name + ".part")
-        urllib.request.urlretrieve(f"{S3}/{rel}", tmp)
+        _download(f"{S3}/{rel}", tmp)
         tmp.replace(dest)
 
 
@@ -202,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch")
     run = sub.add_parser("run")
-    run.add_argument("--jobs", type=int, default=1, help="parallel runs; a 1 mm T1w run needs about 3 GB")
+    run.add_argument("--jobs", type=int, default=1, help="parallel runs; a 1 mm T1w run needs about 1.5 GB")
     run.add_argument("--only", default=None, help="regex on case names")
     run.add_argument("--out", type=Path, default=Path("realdata_results.tsv"))
     run.add_argument("--work", type=Path, default=None, help="output directory for reports (default: <data>/out)")

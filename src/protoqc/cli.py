@@ -96,6 +96,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             mask_path=args.mask,
             series_uid=args.series_uid,
             echo_index=args.echo,
+            # The mosaic and the HTML report overlay two of the maps on the slices.
+            compute_maps=bool(args.write_maps or args.html or args.write_mosaic),
         )
         if args.out is None:
             _guard_default_out_dir(out_dir, report.series.input_sha256)

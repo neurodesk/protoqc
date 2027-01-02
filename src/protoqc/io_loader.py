@@ -644,12 +644,6 @@ def load_nifti(
                 f"Complex-valued NIfTI data ({img.get_data_dtype()}) in {path.name} is unsupported for magnitude QC; "
                 "convert to a real-valued magnitude volume first."
             )
-        raw_arr = np.asanyarray(img.dataobj)
-        if np.iscomplexobj(raw_arr):
-            raise InputLoadError(
-                f"Complex-valued NIfTI data in {path.name} is unsupported for magnitude QC; "
-                "convert to a real-valued magnitude volume first."
-            )
         data = np.asarray(img.get_fdata(dtype=np.float64), dtype=np.float64)
     except InputLoadError:
         raise
@@ -1173,27 +1167,30 @@ def _is_incomplete_mr_image(ds: pydicom.Dataset) -> bool:
     return sop_class is None or str(sop_class) in MR_IMAGE_SOP_CLASS_UIDS
 
 
-def _collect_dicom_files(input_path: Path) -> tuple[list[Path], list[Path]]:
-    """Return (parseable DICOM files, files of the same input that cannot be parsed).
+def _collect_dicom_files(input_path: Path) -> tuple[list[tuple[Path, pydicom.Dataset]], list[Path]]:
+    """Return (parseable DICOM files with their headers, files of the same input that cannot be parsed).
 
     ``_belongs_to_series`` states which unparseable files count; the rest are ignored.
     """
     if input_path.is_file():
-        return [input_path], []
+        try:
+            return [(input_path, pydicom.dcmread(str(input_path), stop_before_pixels=True, force=False))], []
+        except Exception as exc:
+            raise InputLoadError(f"Failed to read DICOM header {input_path}: {exc}") from exc
     if not input_path.is_dir():
         raise InputLoadError(f"Input path not found: {input_path}")
     candidates = sorted(p for p in input_path.rglob("*") if p.is_file() and not p.name.startswith("."))
-    dicom_files: list[Path] = []
+    dicom_files: list[tuple[Path, pydicom.Dataset]] = []
     unparseable: list[Path] = []
     for cand in candidates:
         try:
-            pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)
-            dicom_files.append(cand)
+            dicom_files.append((cand, pydicom.dcmread(str(cand), stop_before_pixels=True, force=False)))
         except Exception:
             unparseable.append(cand)
     if not dicom_files:
         raise InputLoadError(f"No readable DICOM files found in {input_path}")
-    return dicom_files, [p for p in unparseable if _belongs_to_series(p, dicom_files)]
+    readable = [p for p, _ in dicom_files]
+    return dicom_files, [p for p in unparseable if _belongs_to_series(p, readable)]
 
 
 def _parse_pe_direction_dicom(val: Any) -> int | None:
@@ -1218,22 +1215,19 @@ def load_dicom(
     """Load classic single-frame or Enhanced MR DICOM series preserving raw geometry."""
     if echo_index is not None and (isinstance(echo_index, bool) or not isinstance(echo_index, int) or echo_index < 1):
         raise InputLoadError(f"--echo must be a positive 1-based integer, got {echo_index!r}")
-    files, unreadable = _collect_dicom_files(path)
+    headers, unreadable = _collect_dicom_files(path)
     incomplete: list[tuple[str | None, Path]] = []  # (SeriesInstanceUID if known, file)
 
     # Pass 1: headers only (avoid decoding PixelData for unselected series)
     series_paths: dict[str, list[Path]] = {}
-    for fpath in files:
-        try:
-            hdr = pydicom.dcmread(str(fpath), stop_before_pixels=True, force=False)
-        except Exception as exc:
-            raise InputLoadError(f"Failed to read DICOM header {fpath}: {exc}") from exc
+    for fpath, hdr in headers:
         if getattr(hdr, "Rows", None) is None or getattr(hdr, "Columns", None) is None:
             if _is_incomplete_mr_image(hdr):
                 incomplete.append((getattr(hdr, "SeriesInstanceUID", None), fpath))
             continue
         suid = str(getattr(hdr, "SeriesInstanceUID", "UNKNOWN"))
         series_paths.setdefault(suid, []).append(fpath)
+    del headers, hdr  # private vendor tags can make these large; free them before decoding pixels
 
     if not series_paths:
         raise InputLoadError(f"No image DICOM objects found in {path}")

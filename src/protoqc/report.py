@@ -704,6 +704,8 @@ def write_outputs(
     write_mosaic: bool | None = None,
 ) -> dict[str, Path]:
     """Write deterministic report artifacts (JSON, TSVs, optional NIfTI maps, mosaic PNG & HTML)."""
+    if (write_maps or write_html or write_mosaic) and not report.native_maps:
+        raise ValueError("Maps, mosaic and HTML output need a report assessed with compute_maps=True")
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}

@@ -236,7 +236,7 @@ def calibrate_protocol(
         em, msha = load_external_mask(mpath, s) if mpath is not None else (None, None)
         if ref_mask_sha is None:
             ref_mask_sha = msha
-        rep = assess(s, profile, baseline=None, external_mask=em, mask_sha256=msha)
+        rep = assess(s, profile, baseline=None, external_mask=em, mask_sha256=msha, compute_maps=False)
         per_scan_samples.append(_collect_scan_tile_samples(rep))
         if rep.payload["verdict"] == "FAIL":
             failed_refs.append(
@@ -298,6 +298,7 @@ def calibrate_protocol(
             baseline=loo_base,
             external_mask=em_i,
             mask_sha256=msha_i,
+            compute_maps=False,
             _min_baseline_refs=1,
         )
         if r_loo.payload["verdict"] == "FAIL":

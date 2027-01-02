@@ -25,6 +25,10 @@ VALID_MISSING_POLICIES = ("fail", "warn", "skip", "unavailable")
 VALID_LOCAL_MODES = ("auto", "intra", "baseline")
 
 
+# Profile files allowed in one `extends` chain, counting the first.
+MAX_EXTENDS_DEPTH = 32
+
+
 class ProfileValidationError(ValueError):
     """Raised when a protocol profile violates schema or semantic rules."""
 
@@ -722,6 +726,16 @@ def validate_profile_dict(profile: Any) -> dict[str, Any]:
     return profile
 
 
+def _follow_extends(path: Path, seen: set[str]) -> None:
+    """Record a profile file of an `extends` chain in `seen`; reject cycles and overlong chains."""
+    key = str(path)
+    if key in seen:
+        raise ProfileValidationError(f"Cyclic profile extends detected at {path}")
+    if len(seen) >= MAX_EXTENDS_DEPTH:
+        raise ProfileValidationError(f"Profile extends chain is longer than {MAX_EXTENDS_DEPTH} files at {path}")
+    seen.add(key)
+
+
 def _resolve_extends(raw: dict[str, Any], base_dir: Path | None, seen: set[str]) -> dict[str, Any]:
     extends = raw.get("extends")
     stripped = copy.deepcopy({k: v for k, v in raw.items() if k != "extends"})
@@ -748,10 +762,7 @@ def _resolve_extends(raw: dict[str, Any], base_dir: Path | None, seen: set[str])
             ext_path = (base_dir / ext_path).resolve()
         else:
             ext_path = ext_path.resolve()
-        key = str(ext_path)
-        if key in seen:
-            raise ProfileValidationError(f"Cyclic profile extends detected at {ext_path}")
-        seen.add(key)
+        _follow_extends(ext_path, seen)
         if not ext_path.is_file():
             raise ProfileValidationError(f"Extended profile not found: {ext_path}")
         parent_raw = _load_raw_mapping(ext_path)
@@ -793,7 +804,9 @@ def base_preset_name(profile_path: str | Path | None = None, preset: str | None 
     if profile_path is None:
         return preset or DEFAULT_PRESET
     path = Path(profile_path).resolve()
+    seen: set[str] = set()
     while True:
+        _follow_extends(path, seen)
         extends = _load_raw_mapping(path).get("extends")
         if extends is None:
             return DEFAULT_PRESET

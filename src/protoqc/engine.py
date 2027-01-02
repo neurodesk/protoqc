@@ -688,9 +688,14 @@ def assess(
     external_mask: np.ndarray | None = None,
     mask_sha256: str | None = None,
     *,
+    compute_maps: bool = True,
     _min_baseline_refs: int = 2,
 ) -> QCReport:
-    """Pure functional MRI QC assessment over a LoadedSeries and validated profile."""
+    """Pure functional MRI QC assessment over a LoadedSeries and validated profile.
+
+    ``compute_maps=False`` leaves ``native_maps`` empty, which saves memory. The checks do not
+    change, but ``write_outputs`` then cannot write maps, a mosaic or HTML.
+    """
     prof_hash = profile_sha256(profile)
     extra_warnings: list[str] = []
 
@@ -736,7 +741,7 @@ def assess(
         raw_external_mask=masks.get("raw_ext_mask"),
     )
     local_checks, tile_rows, native_maps, local_extra = assess_local_quality(
-        series, masks, profile, baseline=baseline, _ref_vol=ref_vol_pair
+        series, masks, profile, baseline=baseline, compute_maps=compute_maps, _ref_vol=ref_vol_pair
     )
 
     # Merge per-slice PE ghosting into slice_rows
@@ -883,6 +888,7 @@ def assess_path(
     mask_path: str | Path | None = None,
     series_uid: str | None = None,
     echo_index: int | None = None,
+    compute_maps: bool = True,
 ) -> QCReport:
     """Convenience wrapper loading profile, series, and optional mask, then running assess()."""
     profile = load_profile(profile_path=profile_path, preset=preset)
@@ -910,4 +916,6 @@ def assess_path(
     mpath = mask_path or profile["mask"].get("file")
     if mpath is not None:
         ext_mask, mask_sha = load_external_mask(mpath, series)
-    return assess(series, profile, baseline=baseline, external_mask=ext_mask, mask_sha256=mask_sha)
+    return assess(
+        series, profile, baseline=baseline, external_mask=ext_mask, mask_sha256=mask_sha, compute_maps=compute_maps
+    )

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Results do not change: reports, tables and maps are byte-identical to 0.3.0. Baselines must still be recalibrated with `protoqc calibrate`, because a baseline is bound to a hash of the source files.
+
+- A 1 mm T1w run needs about 1.1 GB instead of 3.2 GB. 4D runs gain little, because the series itself takes most of their memory.
+- `local_gibbs` evaluates all edge voxels of a slice at once instead of one by one.
+- DICOM headers are read once instead of twice before the pixel data.
+- `assess` and `assess_path` accept `compute_maps=False`, which skips the map volumes. `protoqc run` uses it unless `--write-maps`, `--write-mosaic` or `--html` is given.
+- A profile `extends` chain may hold at most 32 files.
+
 ## 0.3.0
 
 ProtoQC now lives in its own repository and installs as a Python package. Earlier versions shipped only inside the Neurodesk container recipe.
